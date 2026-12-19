@@ -30,7 +30,7 @@
 
 ## 下载与使用
 
-1. 到本仓库 **Releases** 页面下载 `AppleMusic桌面歌词R1.0.0.exe`（单文件，约 50 MB，免安装，不需要 Python）
+1. 到本仓库 **Releases** 页面下载 `AppleMusicDesktopLyrics-R1.0.0.exe`（单文件，约 50 MB，免安装，不需要 Python；与本地构建的 `dist\AppleMusic桌面歌词R1.0.0.exe` 完全相同）
 2. 把 exe 放到**可写目录**（桌面、D 盘任意文件夹等；不要放 `Program Files`，否则设置和歌词缓存无法保存）
 3. 打开**微软商店版 Apple Music** 并登录，播放歌曲
 4. 双击 exe，托盘出现红色「词」图标，歌词窗出现在屏幕下方居中
