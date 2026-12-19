@@ -1,0 +1,19 @@
+# 运行/构建产物（不进仓库）
+build/
+dist/
+data/
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器/系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

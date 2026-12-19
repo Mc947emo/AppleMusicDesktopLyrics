@@ -1,0 +1,626 @@
+# -*- coding: utf-8 -*-
+"""Apple Music 内部播放时钟（CMTimebase）读取。
+
+原理（T1.0.02 新增）：
+  Apple Music（Windows 版）真正的音频播放引擎不在 AppleMusic.exe 里，而在随它启动的
+  AMPLibraryAgent.exe 进程中（CoreMedia.dll = Apple CoreMedia 的 Windows 移植，FigPlayer 播放栈）。
+  该引擎的播放时钟是一个 CMTimebase 对象，对外只通过导出函数 CMTimebaseGetTime 暴露当前播放位置
+  （CMTime：value / timescale 秒，timescale=1e9，即纳秒级；实测与系统时钟严格 1.0000 同步）。
+  Apple Music 自己的歌词面板用的就是这个时钟。
+
+  本模块做的事（只读时钟，不改 Apple Music 任何行为）：
+    1. 在 AMPLibraryAgent.exe 里对 CoreMedia!CMTimebaseGetTime 入口做一个 inline hook
+       （跳板保留原指令，调用原函数后把返回的 CMTime 和当时的 QPC 时间戳写进一块共享数据区）；
+    2. 本进程每 20ms 通过 ReadProcessMemory 读那块数据（seqlock 风格校验，避免撕裂读）；
+    3. get_position_ms() 用「样本位置 + (当前 QPC − 样本 QPC)」外推，每次新样本（约 1 秒一批，
+       每次 4 连发）自动重锚 —— 相当于直接读 Apple Music 内部播放时钟，误差在毫秒级。
+  附加处理：
+    - 暂停时由 SMTC 播放状态判定：冻结在最后一个样本位置，不外推（SMTC 状态最多滞后约 0.35 秒）；
+    - 拖动/切歌：样本位置跳变，直接跟随样本；
+    - 超过 1.8 秒没有新样本、进程退出、无权限等情况：get_position_ms() 返回 None，调用方回退到 SMTC 时钟；
+    - AMPLibraryAgent 重启后自动重新寻找 PID 并挂接；
+    - 退出时恢复原函数入口字节并释放共享块；若上次异常退出遗留了已挂好的 hook（带 MAGIC），
+      则直接复用旧 hook，不改动目标进程。
+"""
+import ctypes
+import logging
+import struct
+import threading
+import time
+from ctypes import wintypes, c_size_t, c_void_p
+
+# ---- 常量 -----------------------------------------------------------------
+PROC_NAME = "AMPLibraryAgent.exe"
+MODULE_NAME = "coremedia.dll"
+EXPORT_NAME = "CMTimebaseGetTime"
+MAGIC = 0x4B4C4D41            # 'AMLK' 小端：共享块 data+0x38 处，用于识别遗留 hook
+BLOCK_SIZE = 0x2000
+TRAMP_OFF = 0x200
+DATA_OFF = 0x400
+MAGIC_OFF = 0x38
+MAX_EXTRAP_S = 1.8            # 无新样本时最多外推 1.8 秒（正常约每 1.02 秒来一批样本）
+POLL_INTERVAL = 0.02
+REATTACH_EVERY = 2.0
+
+# hook 代码模板（keystone 预编译，长度 117）：
+#   mov rax, TRAMP ; call rax ; ... QPC ... ; mov rdx, DATA ; 写 seq/qpc/value/timescale/flags/epoch/tb
+HOOK_TEMPLATE = bytes.fromhex(
+    "5356574883ec404889cb4889d648b88877665544332211ffd04889c7488d4c2420"
+    "48b800ffeeddccbbaa99ffd048ba78695a4b3c2d1e0f488b44242048894208488b03"
+    "488942108b4308488942188b430c48894220488b43104889422848897230488b0248"
+    "ffc04889024889f84883c4405f5e5bc3")
+TPL_TRAMP_OFF = 15
+TPL_QPC_OFF = 35
+TPL_DATA_OFF = 47
+
+# 已知 CoreMedia.dll（AppleMusicWin 1.1795.14598.0）CMTimebaseGetTime 序言：
+#   48 8b c4             mov rax, rsp
+#   53                   push rbx
+#   55                   push rbp
+#   48 81 ec 98 00 00 00 sub rsp, 0x98
+#   f2 0f 10 0d xx xx xx xx  movsd xmm1, qword ptr [rip+disp32]   ← 需要重定位（偏移 12，长度 8，disp 在 +16）
+KNOWN_PREFIX = bytes.fromhex("488bc453554881ec98000000f20f100d")
+KNOWN_STOLEN = 20
+KNOWN_DISP_OFF = 16
+KNOWN_INSN_END = 20
+
+# ---- Win32 -----------------------------------------------------------------
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.OpenProcess.restype = wintypes.HANDLE
+k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+k32.CloseHandle.argtypes = [wintypes.HANDLE]
+k32.ReadProcessMemory.restype = wintypes.BOOL
+k32.ReadProcessMemory.argtypes = [wintypes.HANDLE, c_void_p, c_void_p, c_size_t, ctypes.POINTER(c_size_t)]
+k32.WriteProcessMemory.restype = wintypes.BOOL
+k32.WriteProcessMemory.argtypes = [wintypes.HANDLE, c_void_p, c_void_p, c_size_t, ctypes.POINTER(c_size_t)]
+k32.VirtualAllocEx.restype = c_void_p
+k32.VirtualAllocEx.argtypes = [wintypes.HANDLE, c_void_p, c_size_t, wintypes.DWORD, wintypes.DWORD]
+k32.VirtualFreeEx.restype = wintypes.BOOL
+k32.VirtualFreeEx.argtypes = [wintypes.HANDLE, c_void_p, c_size_t, wintypes.DWORD]
+k32.VirtualProtectEx.restype = wintypes.BOOL
+k32.VirtualProtectEx.argtypes = [wintypes.HANDLE, c_void_p, c_size_t, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+k32.FlushInstructionCache.restype = wintypes.BOOL
+k32.FlushInstructionCache.argtypes = [wintypes.HANDLE, c_void_p, c_size_t]
+k32.QueryPerformanceCounter.restype = wintypes.BOOL
+k32.QueryPerformanceCounter.argtypes = [ctypes.POINTER(ctypes.c_int64)]
+k32.QueryPerformanceFrequency.restype = wintypes.BOOL
+k32.QueryPerformanceFrequency.argtypes = [ctypes.POINTER(ctypes.c_int64)]
+k32.K32EnumProcessModulesEx.restype = wintypes.BOOL
+k32.K32EnumProcessModulesEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.HMODULE), wintypes.DWORD,
+                                        ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
+k32.K32GetModuleFileNameExW.restype = wintypes.DWORD
+k32.K32GetModuleFileNameExW.argtypes = [wintypes.HANDLE, wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
+
+_freq = ctypes.c_int64()
+k32.QueryPerformanceFrequency(ctypes.byref(_freq))
+QPC_FREQ = float(_freq.value or 10_000_000)
+
+_PROCESS_RIGHTS = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0020 | 0x0400 | 0x1000
+
+
+def qpc_now() -> int:
+    c = ctypes.c_int64()
+    k32.QueryPerformanceCounter(ctypes.byref(c))
+    return c.value
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+def find_process_pid(exe_name: str = PROC_NAME):
+    """Toolhelp32 找进程 PID（同名取第一个）。"""
+    try:
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+        if snap in (None, 0) or snap == wintypes.HANDLE(-1).value:
+            return None
+        try:
+            pe = _PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                if pe.szExeFile.lower() == exe_name.lower():
+                    return int(pe.th32ProcessID)
+                ok = k32.Process32NextW(snap, ctypes.byref(pe))
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        pass
+    return None
+
+
+class _AttachError(Exception):
+    pass
+
+
+def _rpm(h, addr, n):
+    buf = ctypes.create_string_buffer(n)
+    got = c_size_t(0)
+    if k32.ReadProcessMemory(h, c_void_p(addr), buf, n, ctypes.byref(got)) and got.value == n:
+        return buf.raw
+    return None
+
+
+def _wpm(h, addr, data):
+    got = c_size_t(0)
+    if not k32.WriteProcessMemory(h, c_void_p(addr), data, len(data), ctypes.byref(got)) or got.value != len(data):
+        raise _AttachError("WriteProcessMemory 失败 @0x%X err=%d" % (addr, ctypes.get_last_error()))
+
+
+def _module_bases(h):
+    arr = (wintypes.HMODULE * 2048)()
+    need = wintypes.DWORD()
+    out = {}
+    if not k32.K32EnumProcessModulesEx(h, arr, ctypes.sizeof(arr), ctypes.byref(need), 0x03):
+        return out
+    for i in range(min(2048, need.value // ctypes.sizeof(wintypes.HMODULE))):
+        b = ctypes.create_unicode_buffer(520)
+        k32.K32GetModuleFileNameExW(h, arr[i], b, 520)
+        out[b.value.split("\\")[-1].lower()] = arr[i]
+    return out
+
+
+def _find_export_rva(h, mod_base, func_name):
+    """在目标进程已加载的模块映像里解析 PE 导出表，返回函数 RVA。"""
+    hdr = _rpm(h, mod_base, 0x1000)
+    if not hdr or hdr[:2] != b"MZ":
+        raise _AttachError("模块头读取失败")
+    e_lfanew = struct.unpack_from("<I", hdr, 0x3C)[0]
+    nt = _rpm(h, mod_base + e_lfanew, 0x120)
+    if not nt or nt[:4] != b"PE\0\0":
+        raise _AttachError("PE 头异常")
+    opt = 24
+    magic = struct.unpack_from("<H", nt, opt)[0]
+    if magic != 0x20B:
+        raise _AttachError("不是 PE32+ 模块")
+    exp_rva, exp_size = struct.unpack_from("<II", nt, opt + 0x70)
+    if not exp_rva:
+        raise _AttachError("无导出表")
+    ed = _rpm(h, mod_base + exp_rva, 0x28)
+    if not ed:
+        raise _AttachError("导出目录读取失败")
+    num_names = struct.unpack_from("<I", ed, 0x18)[0]
+    funcs_rva = struct.unpack_from("<I", ed, 0x1C)[0]
+    names_rva = struct.unpack_from("<I", ed, 0x20)[0]
+    ords_rva = struct.unpack_from("<I", ed, 0x24)[0]
+    if num_names > 60000:
+        raise _AttachError("导出数量异常")
+    names_tbl = _rpm(h, mod_base + names_rva, num_names * 4)
+    ords_tbl = _rpm(h, mod_base + ords_rva, num_names * 2)
+    if not names_tbl or not ords_tbl:
+        raise _AttachError("导出名字表读取失败")
+    want = func_name.encode("ascii")
+    target_l = want.lower()
+    for i in range(num_names):
+        name_rva = struct.unpack_from("<I", names_tbl, i * 4)[0]
+        raw = _rpm(h, mod_base + name_rva, len(want) + 2)
+        if not raw:
+            continue
+        if raw[:len(want)].lower() == target_l and raw[len(want):len(want) + 1] == b"\0":
+            ord_idx = struct.unpack_from("<H", ords_tbl, i * 2)[0]
+            fn_rva = _rpm(h, mod_base + funcs_rva + ord_idx * 4, 4)
+            if not fn_rva:
+                raise _AttachError("导出地址读取失败")
+            return struct.unpack("<I", fn_rva)[0]
+    raise _AttachError("找不到导出函数 %s" % func_name)
+
+
+def _alloc_near(h, target_addr, size):
+    """在目标函数 ±2GB 内找一块空闲内存（RIP 相对指令重定位后仍可达）。"""
+    k32.VirtualAllocEx.restype = c_void_p
+    base0 = target_addr & ~0xFFFF
+    for k in range(1, 6000):
+        for sgn in (1, -1):
+            cand = base0 + sgn * k * 0x10000
+            if cand <= 0x10000:
+                continue
+            r = k32.VirtualAllocEx(h, c_void_p(cand), size, 0x3000, 0x40)
+            if r:
+                if abs(r - target_addr) < 0x60000000:
+                    return r
+                k32.VirtualFreeEx(h, c_void_p(r), 0, 0x8000)
+    return None
+
+
+def _analyze_prologue(code: bytes, target_va: int, use_known: bool = True):
+    """返回 (stolen_len, fixups)；fixups = [(disp_off_in_stolen, insn_len, insn_va)]。
+
+    已知版本直接走硬编码（快、零依赖）；未知版本（Apple Music 更新了 CoreMedia.dll）用 capstone
+    动态反汇编序言：找到 ≥14 字节的完整指令边界，并记录每条 RIP 相对寻址指令的 disp32 位置，
+    之后在跳板里重定位。遇到分支/无法识别的 disp 布局则抛 _AttachError（调用方回退 SMTC）。
+    """
+    if use_known and code[:len(KNOWN_PREFIX)] == KNOWN_PREFIX:
+        return KNOWN_STOLEN, [(KNOWN_DISP_OFF, 8, target_va + 12)]
+    # 未知版本：用 capstone 动态分析（T1.0.05 起已打包进 exe）
+    try:
+        from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+        from capstone.x86 import X86_OP_MEM, X86_REG_RIP
+    except Exception:
+        raise _AttachError("CoreMedia 版本/序言与预期不符，且没有 capstone 可动态分析")
+    md = Cs(CS_ARCH_X86, CS_MODE_64)
+    md.detail = True
+    stolen = 0
+    fixups = []
+    for ins in md.disasm(code, target_va):
+        off = stolen
+        if ins.mnemonic.startswith("j") or ins.mnemonic in ("call", "ret", "retf", "iret", "syscall", "int", "int3", "loop"):
+            raise _AttachError("序言含分支/控制流指令，放弃 inline hook")
+        stolen += ins.size
+        for op in ins.operands:
+            if op.type == X86_OP_MEM and op.mem.base == X86_REG_RIP:
+                disp_off = off + ins.size - 4
+                try:
+                    enc_disp = struct.unpack_from("<i", code, disp_off)[0]
+                except Exception:
+                    enc_disp = None
+                if enc_disp != op.mem.disp:
+                    raise _AttachError("RIP 相对指令的 disp32 不在指令末尾，暂不支持自动重定位")
+                fixups.append((disp_off, ins.size, ins.address))
+        if stolen >= 14:
+            break
+    if stolen < 14:
+        raise _AttachError("序言长度不足")
+    return stolen, fixups
+
+
+def selftest_prologue() -> str:
+    """--diag 自检：强制走 capstone 动态路径解析已知版本序言，验证打包后的反汇编链路可用。"""
+    try:
+        import capstone as _cs
+        sample = KNOWN_PREFIX + b"\x00\x00\x00\x00" + b"\x00" * 12
+        stolen, fixups = _analyze_prologue(sample, 0x180000000, use_known=False)
+        ok = (stolen == KNOWN_STOLEN and len(fixups) == 1 and fixups[0][0] == KNOWN_DISP_OFF)
+        return "OK stolen=%d fixups=%r (%s %s)" % (stolen, fixups, "match-known" if ok else "DIFF", getattr(_cs, "__version__", ""))
+    except Exception as e:
+        return "FAIL %r" % (e,)
+
+
+class InternalClock:
+    """后台线程挂接 AMPLibraryAgent 的 CMTimebase 时钟，供歌词窗口每帧查询。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._stop_evt = threading.Event()
+        self._thread = None
+        # 样本状态
+        self._has_sample = False
+        self._pos_s = 0.0
+        self._qpc = 0
+        self._seq = 0
+        self._frozen = False
+        self._prev_qpc = 0
+        self._prev_pos_s = 0.0
+        self._burst_qpc = 0
+        self._burst_pos_s = 0.0
+        self._tb_ptr = 0
+        self._seen = 0
+        self._smtc_status = ""
+        # 连接状态
+        self._h = None
+        self._pid = None
+        self._blk = None
+        self._data_va = None
+        self._orig_prefix = None
+        self._we_installed = False
+        self._state_text = "未连接"
+        self._last_attach_try = 0.0
+        self._last_err = ""
+
+    # ---------------- 对外接口
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_evt.clear()
+        self._thread = threading.Thread(target=self._run, name="amclock", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop_evt.set()
+        if self._thread:
+            self._thread.join(timeout=1.5)
+        self._cleanup(detach_target=True)
+
+    def status_text(self) -> str:
+        with self._lock:
+            return self._state_text
+
+    def get_position_ms(self):
+        """返回当前播放位置（毫秒，float）；内部时钟不可用时返回 None（调用方回退 SMTC）。"""
+        with self._lock:
+            if not self._has_sample:
+                return None
+            pos_s = self._pos_s
+            q = self._qpc
+            smtc = self._smtc_status
+        dt = (qpc_now() - q) / QPC_FREQ
+        if dt < -0.08:
+            return None
+        if dt < 0:
+            dt = 0.0
+        # 暂停/停止：SMTC 状态优先（最多滞后一个 SMTC 轮询周期），冻结在最后一个样本位置，不外推
+        if smtc and smtc != "playing":
+            return max(0.0, pos_s * 1000.0)
+        if dt > MAX_EXTRAP_S:
+            return None
+        return max(0.0, (pos_s + dt) * 1000.0)
+
+    def note_status(self, status: str):
+        """SMTC 播放状态（playing / paused / stopped …），由控制器在每次 SMTC 更新时调用。"""
+        if status:
+            self._smtc_status = status
+
+    def sample_count(self):
+        with self._lock:
+            return self._seen
+
+    # ---------------- 后台线程
+
+    def _set_state(self, text, log=False, warn=False):
+        changed = text != self._state_text
+        self._state_text = text
+        if changed and log:
+            (logging.warning if warn else logging.info)("内部时钟: %s", text)
+
+    def _run(self):
+        while not self._stop_evt.is_set():
+            if self._h is None:
+                now = time.monotonic()
+                if now - self._last_attach_try >= REATTACH_EVERY:
+                    self._last_attach_try = now
+                    self._try_attach()
+                self._stop_evt.wait(0.15)
+                continue
+            # 已连接：轮询共享数据块
+            raw = _rpm(self._h, self._data_va, 0x40)
+            if raw is None:
+                self._handle_detached()
+                continue
+            seq, q, val, ts, flags, epoch, tb, magic = struct.unpack_from("<QQqQQqQI", raw, 0)
+            if seq != self._seq:
+                self._on_sample(seq, q, val, ts, flags, tb)
+            self._stop_evt.wait(POLL_INTERVAL)
+
+    def _on_sample(self, seq, q, val, ts, flags, tb):
+        if ts == 0 or (flags & 1) == 0:      # kCMTimeFlags_Valid
+            return
+        pos_s = val / float(ts)
+        if pos_s < -0.5 or pos_s > 24 * 3600.0:
+            return
+        if pos_s < 0:
+            pos_s = 0.0
+        with self._lock:
+            self._seen += 1
+            self._has_sample = True
+            self._seq = seq
+            self._qpc = q
+            self._pos_s = pos_s
+            self._tb_ptr = tb
+            self._prev_qpc = q
+            self._prev_pos_s = pos_s
+
+    def _handle_detached(self):
+        pid = self._pid
+        self._cleanup(detach_target=False)
+        self._set_state("目标进程已退出或连接丢失（等待重新连接）", log=True, warn=True)
+        # 重置样本，避免用到旧时钟
+        with self._lock:
+            self._has_sample = False
+            self._frozen = False
+            self._seq = 0
+            self._seen = 0
+        self._last_attach_try = 0.0
+        self._last_err = ""
+        _ = pid
+
+    def _try_attach(self):
+        pid = find_process_pid(PROC_NAME)
+        if not pid:
+            self._set_state("未找到 %s（Apple Music 未在播放？）" % PROC_NAME)
+            return
+        try:
+            self._attach(pid)
+        except Exception as e:
+            msg = str(e)
+            self._cleanup(detach_target=False)
+            if msg != self._last_err:
+                self._last_err = msg
+                self._set_state("挂接失败 pid=%d: %s（回退 SMTC 时钟）" % (pid, msg), log=True, warn=True)
+            else:
+                self._state_text = "挂接失败: %s" % msg
+
+    def _attach(self, pid):
+        h = k32.OpenProcess(_PROCESS_RIGHTS, False, pid)
+        if not h:
+            raise _AttachError("OpenProcess 失败 err=%d（权限不足）" % ctypes.get_last_error())
+        mods = _module_bases(h)
+        cm_base = mods.get(MODULE_NAME)
+        k32_base = mods.get("kernel32.dll")
+        if not cm_base:
+            k32.CloseHandle(h)
+            raise _AttachError("目标进程未加载 CoreMedia.dll")
+        if not k32_base:
+            k32.CloseHandle(h)
+            raise _AttachError("找不到 kernel32.dll")
+        exp_rva = _find_export_rva(h, cm_base, EXPORT_NAME)
+        target = cm_base + exp_rva
+        code = _rpm(h, target, 32)
+        if not code:
+            k32.CloseHandle(h)
+            raise _AttachError("目标函数内存不可读")
+
+        # 情况 A：上次遗留的 hook（入口已是我们写的绝对跳转）
+        if code[:6] == b"\xFF\x25\x00\x00\x00\x00":
+            blk = struct.unpack_from("<Q", code, 6)[0]
+            data_va = blk + DATA_OFF
+            d = _rpm(h, data_va, 0x40)
+            if d and struct.unpack_from("<I", d, MAGIC_OFF)[0] == MAGIC:
+                self._h = h
+                self._pid = pid
+                self._blk = blk
+                self._data_va = data_va
+                self._orig_prefix = None
+                self._we_installed = False
+                self._has_sample = False
+                self._frozen = False
+                self._seen = 0
+                initial = struct.unpack_from("<Q", d, 0)[0]
+                self._seq = initial   # 跳过历史样本
+                self._set_state("已连接 pid=%d（复用已有挂接，共享块 0x%X）" % (pid, blk), log=True)
+                return
+            k32.CloseHandle(h)
+            raise _AttachError("入口已被其他程序修改")
+
+        # 情况 B：全新的挂接
+        self_qpc_va = ctypes.cast(k32.QueryPerformanceCounter, c_void_p).value
+        hm = ctypes.WinDLL("kernel32").GetModuleHandleW
+        hm.restype = c_void_p
+        hm.argtypes = [wintypes.LPCWSTR]
+        self_k32 = hm("kernel32.dll")
+        qpc_rva = self_qpc_va - self_k32
+        tqpc = k32_base + qpc_rva
+
+        stolen_len, fixups = _analyze_prologue(code, target)
+        if fixups:
+            # 只支持“指令末尾 4 字节 disp32”的 RIP 相对形式（已知版本正是 movsd xmm1,[rip+disp32]）
+            pass
+        blk = _alloc_near(h, target, BLOCK_SIZE)
+        if not blk:
+            k32.CloseHandle(h)
+            raise _AttachError("目标进程内找不到可用的近地址内存")
+        hook_va = blk
+        tramp_va = blk + TRAMP_OFF
+        data_va = blk + DATA_OFF
+        try:
+            # 跳板：重定位 stolen 字节 + 绝对跳回
+            stolen_adj = bytearray(code[:stolen_len])
+            for disp_off, insn_len, insn_va in fixups:
+                orig_disp = struct.unpack_from("<i", stolen_adj, disp_off)[0]
+                # 修正：disp_new = disp_old + (insn_va − trampoline_insn_va)
+                insn_off_in_stolen = insn_va - target
+                new_disp = orig_disp + insn_va - (tramp_va + insn_off_in_stolen)
+                if not (-2147483648 <= new_disp <= 2147483647):
+                    raise _AttachError("跳板重定位超出 ±2GB")
+                struct.pack_into("<i", stolen_adj, disp_off, new_disp)
+            back = b"\xFF\x25\x00\x00\x00\x00" + struct.pack("<Q", target + stolen_len)
+            tramp = bytes(stolen_adj) + back
+            # hook 模板
+            hook = bytearray(HOOK_TEMPLATE)
+            struct.pack_into("<Q", hook, TPL_TRAMP_OFF, tramp_va)
+            struct.pack_into("<Q", hook, TPL_QPC_OFF, tqpc)
+            struct.pack_into("<Q", hook, TPL_DATA_OFF, data_va)
+            # 写目标进程内存
+            _wpm(h, tramp_va, tramp)
+            _wpm(h, hook_va, bytes(hook))
+            init_data = bytearray(0x40)
+            struct.pack_into("<I", init_data, MAGIC_OFF, MAGIC)
+            _wpm(h, data_va, bytes(init_data))
+            # 改入口：绝对跳转 jmp qword ptr [rip+0] -> hook_va
+            patch = b"\xFF\x25\x00\x00\x00\x00" + struct.pack("<Q", hook_va)
+            page = target & ~0xFFF
+            old_prot = wintypes.DWORD(0)
+            if not k32.VirtualProtectEx(h, c_void_p(page), 0x2000, 0x40, ctypes.byref(old_prot)):
+                raise _AttachError("VirtualProtectEx 失败 err=%d" % ctypes.get_last_error())
+            try:
+                _wpm(h, target, patch)
+                k32.FlushInstructionCache(h, c_void_p(target), len(patch))
+            finally:
+                tmp = wintypes.DWORD(0)
+                k32.VirtualProtectEx(h, c_void_p(page), 0x2000, old_prot.value, ctypes.byref(tmp))
+            self._orig_prefix = code[:stolen_len]
+        except Exception:
+            try:
+                k32.VirtualFreeEx(h, c_void_p(blk), 0, 0x8000)
+            except Exception:
+                pass
+            k32.CloseHandle(h)
+            raise
+
+        self._h = h
+        self._pid = pid
+        self._blk = blk
+        self._data_va = data_va
+        self._we_installed = True
+        self._has_sample = False
+        self._seq = 0
+        self._frozen = False
+        self._seen = 0
+        self._set_state("已连接 pid=%d（%s RVA=0x%X，共享块 0x%X）" % (pid, EXPORT_NAME, exp_rva, blk), log=True)
+
+    def _cleanup(self, detach_target: bool = True):
+        """关闭句柄；detach_target=True 时把目标函数入口恢复原字节并释放共享块。"""
+        h, pid, blk, target_restore, prefix = self._h, self._pid, self._blk, None, self._orig_prefix
+        we = self._we_installed
+        self._h = None
+        self._pid = None
+        self._blk = None
+        self._data_va = None
+        self._orig_prefix = None
+        self._we_installed = False
+        if not h:
+            return
+        try:
+            if detach_target and we and prefix and pid and blk:
+                # 重新算 target：CoreMedia base + 导出 RVA
+                mods = _module_bases(h)
+                cm_base = mods.get(MODULE_NAME)
+                if cm_base:
+                    try:
+                        exp_rva = _find_export_rva(h, cm_base, EXPORT_NAME)
+                        target = cm_base + exp_rva
+                        page = target & ~0xFFF
+                        old_prot = wintypes.DWORD(0)
+                        if k32.VirtualProtectEx(h, c_void_p(page), 0x2000, 0x40, ctypes.byref(old_prot)):
+                            _wpm(h, target, prefix)
+                            k32.FlushInstructionCache(h, c_void_p(target), len(prefix))
+                            tmp = wintypes.DWORD(0)
+                            k32.VirtualProtectEx(h, c_void_p(page), 0x2000, old_prot.value, ctypes.byref(tmp))
+                    except Exception:
+                        pass
+                try:
+                    k32.VirtualFreeEx(h, c_void_p(blk), 0, 0x8000)
+                except Exception:
+                    pass
+        finally:
+            try:
+                k32.CloseHandle(h)
+            except Exception:
+                pass
+
+
+def diag_lines(wait_s: float = 1.6):
+    """--diag 用：尝试挂接片刻，返回诊断文本行列表。"""
+    lines = []
+    try:
+        import capstone as _cs
+        lines.append("capstone: OK %s" % getattr(_cs, "__version__", ""))
+    except Exception as e:
+        lines.append("capstone: ERROR %r" % (e,))
+    lines.append("prologue_analyze_selftest: " + selftest_prologue())
+    pid = find_process_pid(PROC_NAME)
+    lines.append("internal_clock: %s pid=%s" % (PROC_NAME, pid))
+    clk = InternalClock()
+    try:
+        clk.start()
+        time.sleep(wait_s)
+        lines.append("internal_clock state: " + clk.status_text())
+        p = clk.get_position_ms()
+        lines.append("internal_clock samples=%d pos=%s" % (clk.sample_count(), ("%.1fms" % p) if p is not None else "None"))
+    except Exception as e:
+        lines.append("internal_clock ERROR: %r" % (e,))
+    finally:
+        try:
+            clk.stop()
+        except Exception:
+            pass
+    return lines

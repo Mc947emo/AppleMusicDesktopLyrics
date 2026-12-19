@@ -1,0 +1,10 @@
+PySide6>=6.8
+winrt-runtime>=3.0
+winrt-Windows.Foundation>=3.0
+winrt-Windows.Foundation.Collections>=3.0
+winrt-Windows.Media>=3.0
+winrt-Windows.Media.Control>=3.0
+winrt-Windows.Storage.Streams>=3.0
+zhconv>=1.4
+# Apple Music 内部时钟：未知版本 CoreMedia.dll 序言动态分析
+capstone>=5.0

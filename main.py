@@ -1,0 +1,539 @@
+# -*- coding: utf-8 -*-
+"""Apple Music 桌面歌词 —— 入口。
+
+用 Windows 系统媒体控件（SMTC）读取 Apple Music 的播放信息，
+抓取逐行歌词显示在置顶透明悬浮窗里。
+"""
+import argparse
+import ctypes
+import logging
+import sys
+import threading
+
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QIcon, QLinearGradient,
+                           QPainter, QPixmap)
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+
+import amwindow
+import autostart
+import config
+import lyrics
+import version
+from amclock import InternalClock
+from overlay import LyricsWindow
+from smtc import SmtcControl, SmtcWorker
+
+
+# ---------------------------------------------------------------- 基础设施
+
+def setup_logging():
+    try:
+        config.ensure_dirs()
+        logging.basicConfig(
+            filename=str(config.LOG_FILE),
+            level=logging.INFO,
+            format="%(asctime)s [%(levelname)s] %(message)s",
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def acquire_single_instance():
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        handle = k32.CreateMutexW(None, False, "Local\\AppleMusicDesktopLyrics_v1")
+        if k32.GetLastError() == 183:   # ERROR_ALREADY_EXISTS
+            return None
+        return handle
+    except Exception:
+        return True
+
+
+def make_tray_icon() -> QIcon:
+    icon = QIcon()
+    for size in (64, 32, 20):
+        pm = QPixmap(size, size)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = max(2.0, size * 0.22)
+        grad = QLinearGradient(0, 0, size, size)
+        grad.setColorAt(0.0, QColor("#FA2D48"))
+        grad.setColorAt(1.0, QColor("#FF7A8A"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(grad))
+        p.drawRoundedRect(1, 1, size - 2, size - 2, r, r)
+        font = QFont("Microsoft YaHei UI")
+        font.setPixelSize(int(size * 0.58))
+        font.setWeight(QFont.Weight.Bold)
+        p.setFont(font)
+        p.setPen(QColor("#FFFFFF"))
+        p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, "词")
+        p.end()
+        icon.addPixmap(pm)
+    return icon
+
+
+class LyricsService(QObject):
+    """后台抓歌词（缓存命中时同步返回）。"""
+    loaded = Signal(str, object)
+
+    def request(self, title: str, artist: str, duration_ms: int, force: bool = False):
+        key = lyrics.cache_key(title, artist)
+        if not force:
+            cached = lyrics.load_cache(title, artist)
+            if cached is not None:
+                self.loaded.emit(key, cached)
+                return
+
+        def work():
+            try:
+                data = lyrics.fetch_lyrics(title, artist, duration_ms)
+                if data is None:
+                    out = {"v": lyrics.CACHE_VERSION, "title": title, "artist": artist,
+                           "source": "", "lines": [], "not_found": True}
+                else:
+                    out = data
+                lyrics.save_cache(title, artist, out)
+                self.loaded.emit(key, out)
+            except Exception as e:
+                logging.warning("获取歌词失败 %s - %s: %r", title, artist, e)
+                self.loaded.emit(key, {"error": True})
+
+        threading.Thread(target=work, name="lyrics-fetch", daemon=True).start()
+
+
+# ---------------------------------------------------------------- 控制器
+
+class Controller(QObject):
+    def __init__(self, app: QApplication, snapshot_path: str | None = None,
+                 snapshot_delay: float = 8.0):
+        super().__init__()
+        self.app = app
+        self.settings = config.load_settings()
+        self.window = LyricsWindow(self.settings)
+        self.clock = InternalClock()
+        self.window.set_clock_source(self.clock)
+        # T1.0.02：时钟源从 SMTC 估计换成 Apple Music 内部 CMTimebase，旧版按歌偏移是给旧时钟补差的，清空一次
+        if not self.settings.get("clock_v102"):
+            self.settings["song_offsets"] = {}
+            self.settings["clock_v102"] = True
+            logging.info("T1.0.02 时钟升级：清空旧版按歌偏移")
+        self.service = LyricsService()
+        self.worker = SmtcWorker()
+        self.control = SmtcControl()
+        self.window.control_clicked.connect(self.on_control_clicked)
+
+        self.window.track_changed.connect(self.on_track_changed)
+        self.window.menu_requested.connect(self.show_menu)
+        self.window.settings_dirty.connect(self.persist)
+        self.window.lock_toggled.connect(self.on_lock_requested)
+        self.window.font_step.connect(self.change_font)
+        self.service.loaded.connect(self.on_lyrics_loaded)
+        self.worker.state.connect(self.on_worker_state)
+
+        self.tray = QSystemTrayIcon(make_tray_icon(), self)
+        self.tray.setToolTip(f"{version.APP_NAME} v{version.VERSION}")
+        self.menu = QMenu()
+        self.menu.aboutToShow.connect(self.sync_menu)
+        self._build_menu()
+        self.tray.setContextMenu(self.menu)
+        self.tray.show()
+
+        self.window.place_initial()
+        self.window.set_locked(bool(self.settings.get("locked", False)))
+        if self.settings.get("visible", True):
+            self.window.show()
+        self.persist()
+
+        self.worker.start()
+        self.control.start()
+        self.clock.start()
+        logging.info("==== 启动 %s v%s ====", version.APP_NAME, version.VERSION)
+
+        if snapshot_path:
+            QTimer.singleShot(int(snapshot_delay * 1000),
+                              lambda: self._take_snapshot(snapshot_path))
+
+    def on_worker_state(self, st: dict):
+        """SMTC 状态 → 通知内部时钟（暂停时冻结），再交给歌词窗口。"""
+        try:
+            self.clock.note_status(st.get("status", "") if isinstance(st, dict) else "")
+        except Exception:
+            pass
+        self.window.apply_state(st)
+
+    # ---------------- 菜单
+
+    def _build_menu(self):
+        m = self.menu
+        self.act_show = m.addAction("显示歌词")
+        self.act_show.setCheckable(True)
+        self.act_show.triggered.connect(self.toggle_visible)
+
+        self.act_lock = m.addAction("锁定歌词（鼠标穿透）")
+        self.act_lock.setCheckable(True)
+        self.act_lock.triggered.connect(lambda checked: self.set_lock(checked, notify=True))
+
+        self.act_trans = m.addAction("显示翻译")
+        self.act_trans.setCheckable(True)
+        self.act_trans.triggered.connect(self.toggle_translation)
+
+        self.act_header = m.addAction("显示歌名 / 歌手")
+        self.act_header.setCheckable(True)
+        self.act_header.triggered.connect(self.toggle_header)
+
+        m.addSeparator()
+        self.act_font_up = m.addAction("字号 +")
+        self.act_font_up.triggered.connect(lambda: self.change_font(2))
+        self.act_font_dn = m.addAction("字号 −")
+        self.act_font_dn.triggered.connect(lambda: self.change_font(-2))
+
+        self.act_early = m.addAction("歌词提前 0.1 秒")
+        self.act_early.triggered.connect(lambda: self.change_offset(100))
+        self.act_late = m.addAction("歌词延后 0.1 秒")
+        self.act_late.triggered.connect(lambda: self.change_offset(-100))
+        self.act_offset_reset = m.addAction("当前歌偏移归零")
+        self.act_offset_reset.triggered.connect(lambda: self.change_offset(None))
+
+        m.addSeparator()
+        self.act_clock = m.addAction("内部时钟：未连接")
+        self.act_clock.setEnabled(False)
+        self.act_refetch = m.addAction("重新搜索歌词")
+        self.act_refetch.triggered.connect(self.refetch_lyrics)
+        self.act_reset_pos = m.addAction("重置位置")
+        self.act_reset_pos.triggered.connect(self.reset_position)
+
+        m.addSeparator()
+        self.act_am = m.addAction("隐藏 Apple Music 到后台")
+        self.act_am.triggered.connect(self.toggle_am_window)
+        self.act_autostart = m.addAction("开机自启")
+        self.act_autostart.setCheckable(True)
+        self.act_autostart.triggered.connect(self.toggle_autostart)
+
+        m.addSeparator()
+        self.act_quit = m.addAction("退出")
+        self.act_quit.triggered.connect(self.quit)
+
+    def sync_menu(self):
+        fs = int(self.settings.get("font_size", 36))
+        self.act_show.setChecked(bool(self.settings.get("visible", True)))
+        self.act_lock.setChecked(bool(self.settings.get("locked", False)))
+        self.act_trans.setChecked(bool(self.settings.get("show_translation", True)))
+        self.act_header.setChecked(bool(self.settings.get("show_header", True)))
+        self.act_autostart.setChecked(autostart.is_enabled())
+        try:
+            hwnd = amwindow.find_main_window()
+            if not hwnd:
+                self.act_am.setText("隐藏 Apple Music 到后台（未运行）")
+                self.act_am.setEnabled(False)
+            else:
+                self.act_am.setEnabled(True)
+                if amwindow.is_window_visible(hwnd):
+                    self.act_am.setText("隐藏 Apple Music 到后台（继续播放）")
+                else:
+                    self.act_am.setText("显示 Apple Music 窗口")
+        except Exception:
+            self.act_am.setEnabled(False)
+        self.act_font_up.setText(f"字号 +（当前 {fs}）")
+        title, _ = self.window.current_key()
+        off = self.window.offset_ms()
+        self.act_early.setText(f"歌词提前 0.1 秒（当前 {off / 1000:+.1f} 秒）")
+        self.act_offset_reset.setEnabled(bool(title) and off != 0)
+        self.act_refetch.setEnabled(bool(title))
+        try:
+            st = self.clock.status_text()
+            samples = self.clock.sample_count()
+            if st.startswith("已连接"):
+                pid_part = st.split(" ")[1].strip("（）") if " " in st else ""
+                self.act_clock.setText(f"时钟模式：内部时钟（逐字高精度）  {pid_part} · 样本 {samples}")
+            else:
+                short = st
+                if short.startswith("挂接失败"):
+                    short = short.split("（回退")[0][:34]
+                elif "未找到" in short:
+                    short = "未找到播放引擎"
+                elif short in ("未连接", ""):
+                    short = "连接中…"
+                self.act_clock.setText(f"时钟模式：兼容模式（SMTC 估算）  {short[:34]}")
+        except Exception:
+            pass
+
+    def show_menu(self):
+        self.sync_menu()
+        self.menu.popup(QCursor.pos())
+
+    # ---------------- 业务
+
+    def _song_offset(self, key: str) -> int:
+        so = self.settings.get("song_offsets")
+        if not isinstance(so, dict):
+            return 0
+        try:
+            return int(so.get(key, 0))
+        except Exception:
+            return 0
+
+    def on_track_changed(self, title: str, artist: str, duration_ms: int):
+        logging.info("切歌: %s - %s (%.0f ms)", title, artist, duration_ms)
+        self.window.set_offset_ms(self._song_offset(lyrics.cache_key(title, artist)))
+        self.service.request(title, artist, duration_ms)
+
+    def on_lyrics_loaded(self, key: str, data):
+        title, artist = self.window.current_key()
+        if lyrics.cache_key(title, artist) != key:
+            return   # 过期请求
+        self.window.set_lyrics(data)
+        if isinstance(data, dict):
+            if data.get("error"):
+                logging.info("歌词获取失败: %s - %s", title, artist)
+            elif data.get("lines"):
+                word_lines = sum(1 for x in data["lines"] if isinstance(x, dict) and x.get("w"))
+                logging.info("歌词已加载: %s - %s | %s | %d 行（逐字 %d 行）",
+                             title, artist, data.get("source"), len(data["lines"]), word_lines)
+            else:
+                logging.info("暂无歌词: %s - %s", title, artist)
+
+    def toggle_visible(self, checked=None):
+        v = (not bool(self.settings.get("visible", True))) if checked is None else bool(checked)
+        self.settings["visible"] = v
+        if v:
+            self.window.show()
+            self.window.set_locked(bool(self.settings.get("locked", False)))
+            self.window._apply_click_through(bool(self.settings.get("locked", False)))
+        else:
+            self.window.hide()
+        self.persist()
+
+    def on_lock_requested(self, locked: bool):
+        self.set_lock(locked, notify=locked)
+
+    def set_lock(self, locked: bool, notify: bool = False):
+        self.settings["locked"] = bool(locked)
+        self.window.set_locked(bool(locked))
+        if self.settings.get("visible", True) and not self.window.isVisible():
+            self.window.show()
+        self.window._apply_click_through(bool(locked))
+        self.persist()
+        if notify and locked:
+            self.tray.showMessage(
+                version.APP_NAME,
+                "已锁定：鼠标会穿透歌词。要修改或解锁，请右键系统托盘里的红色“词”图标。",
+                QSystemTrayIcon.MessageIcon.Information, 3500)
+
+    def toggle_translation(self, checked):
+        self.settings["show_translation"] = bool(checked)
+        self.persist()
+        self.window.update()
+
+    def toggle_header(self, checked):
+        self.settings["show_header"] = bool(checked)
+        self.persist()
+        self.window.relayout()
+
+    def on_control_clicked(self, cmd: str):
+        logging.info("悬停控制条: %s", cmd)
+        self.control.send(cmd)
+
+    def toggle_autostart(self, checked=None):
+        want = (not autostart.is_enabled()) if checked is None else bool(checked)
+        ok = autostart.set_enabled(want)
+        if ok:
+            self.tray.showMessage(
+                version.APP_NAME,
+                "已开启开机自启：登录后自动启动桌面歌词。" if want else "已关闭开机自启。",
+                QSystemTrayIcon.MessageIcon.Information, 2500)
+
+    def toggle_am_window(self):
+        hwnd = amwindow.find_main_window()
+        if not hwnd:
+            return
+        if amwindow.is_window_visible(hwnd):
+            ok = amwindow.hide_main_window(hwnd)
+            logging.info("隐藏 Apple Music 窗口 0x%X -> %s", hwnd, ok)
+            if ok:
+                self.tray.showMessage(
+                    version.APP_NAME,
+                    "Apple Music 已隐藏到后台继续播放。\n要恢复窗口：右键托盘「词」图标 →「显示 Apple Music 窗口」。",
+                    QSystemTrayIcon.MessageIcon.Information, 4500)
+        else:
+            ok = amwindow.show_main_window(hwnd)
+            logging.info("显示 Apple Music 窗口 0x%X -> %s", hwnd, ok)
+
+    def change_font(self, delta: int):
+        fs = int(self.settings.get("font_size", 36)) + int(delta)
+        fs = max(16, min(84, fs))
+        self.settings["font_size"] = fs
+        self.persist()
+        self.window.relayout()
+
+    def change_offset(self, delta):
+        title, artist = self.window.current_key()
+        if not title:
+            return
+        key = lyrics.cache_key(title, artist)
+        so = self.settings.get("song_offsets")
+        if not isinstance(so, dict):
+            so = {}
+            self.settings["song_offsets"] = so
+        cur = self._song_offset(key)
+        if delta is None:
+            off = 0
+        else:
+            off = max(-5000, min(5000, cur + int(delta)))
+        if off == 0:
+            so.pop(key, None)
+        else:
+            so[key] = off
+        self.window.set_offset_ms(off)
+        self.persist()
+        logging.info("歌词偏移 %s - %s: %+d ms", title, artist, off)
+
+    def refetch_lyrics(self):
+        title, artist = self.window.current_key()
+        if not title:
+            return
+        lyrics.delete_cache(title, artist)
+        self.window.set_loading()
+        self.service.request(title, artist, int(self.window.duration_ms()), force=True)
+
+    def reset_position(self):
+        self.window.reset_position()
+        self.persist()
+
+    def persist(self):
+        config.save_settings(self.settings)
+
+    def quit(self):
+        logging.info("退出")
+        self.persist()
+        try:
+            self.worker.stop()
+            self.worker.wait(1500)
+        except Exception:
+            pass
+        try:
+            self.clock.stop()
+        except Exception:
+            pass
+        try:
+            self.control.stop()
+            self.control.wait(800)
+        except Exception:
+            pass
+        self.tray.hide()
+        self.app.quit()
+
+    def _take_snapshot(self, path: str):
+        try:
+            pm = self.window.grab()
+            ok = pm.save(path)
+            logging.info("snapshot %s -> %s (%dx%d)", "ok" if ok else "fail", path,
+                         pm.width(), pm.height())
+        except Exception as e:
+            logging.warning("snapshot failed: %r", e)
+        finally:
+            QTimer.singleShot(150, self.quit)
+
+
+def run_diag(out_path: str) -> None:
+    """诊断模式：不开窗口，只把 WinRT/SMTC/zhconv 在打包环境里的自检结果写到文件。"""
+    import asyncio
+    from pathlib import Path
+
+    lines = []
+    try:
+        from winrt.windows.media.control import (
+            GlobalSystemMediaTransportControlsSessionManager as SessionManager,
+        )
+        lines.append("winrt import: OK")
+
+        async def probe():
+            mgr = await SessionManager.request_async()
+            sessions = list(mgr.get_sessions())
+            lines.append(f"sessions: {len(sessions)}")
+            for s in sessions:
+                lines.append(f"AUMID: {s.source_app_user_model_id}")
+                try:
+                    p = await s.try_get_media_properties_async()
+                    lines.append(f"title: {p.title!r} | artist: {p.artist!r} | album: {p.album_title!r}")
+                except Exception as e:
+                    lines.append(f"props ERR: {e!r}")
+                try:
+                    tl = s.get_timeline_properties()
+                    info = s.get_playback_info()
+                    lines.append(f"status: {info.playback_status} | pos: {tl.position} | end: {tl.end_time} | updated: {tl.last_updated_time}")
+                except Exception as e:
+                    lines.append(f"timeline ERR: {e!r}")
+
+        asyncio.run(probe())
+        lines.append("SMTC probe: OK")
+    except Exception as e:
+        lines.append(f"winrt/SMTC ERROR: {e!r}")
+
+    try:
+        import zhconv
+        lines.append("zhconv: " + zhconv.convert("測試 詞 遊蕩", "zh-cn"))
+    except Exception as e:
+        lines.append(f"zhconv ERROR: {e!r}")
+
+    try:
+        import qrc_codec
+        lines.append("qrc_codec: OK")
+    except Exception as e:
+        lines.append(f"qrc_codec ERROR: {e!r}")
+
+    try:
+        import amclock
+        lines.extend(amclock.diag_lines(1.6))
+    except Exception as e:
+        lines.append(f"amclock ERROR: {e!r}")
+
+    try:
+        import amwindow
+        hwnd = amwindow.find_main_window()
+        lines.append(f"amwindow: hwnd={hwnd} visible={amwindow.is_window_visible(hwnd)}")
+    except Exception as e:
+        lines.append(f"amwindow ERROR: {e!r}")
+
+    try:
+        import autostart
+        lines.append(f"autostart: enabled={autostart.is_enabled()}")
+    except Exception as e:
+        lines.append(f"autostart ERROR: {e!r}")
+
+    try:
+        Path(out_path).write_text("\n".join(lines), "utf-8")
+    except Exception:
+        pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--snapshot", default=None)
+    parser.add_argument("--delay", type=float, default=8.0)
+    parser.add_argument("--diag", default=None)
+    args, _ = parser.parse_known_args()
+
+    setup_logging()
+    if args.diag:
+        run_diag(args.diag)
+        return 0
+    if acquire_single_instance() is None:
+        logging.info("已有实例在运行，本次启动退出")
+        return 0
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setApplicationName(config.APP_NAME)
+
+    Controller(app, snapshot_path=args.snapshot, snapshot_delay=args.delay)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

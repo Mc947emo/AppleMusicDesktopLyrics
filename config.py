@@ -1,0 +1,62 @@
+# -*- coding: utf-8 -*-
+"""路径与本地设置。"""
+import json
+import sys
+from pathlib import Path
+
+APP_NAME = "Apple Music 桌面歌词"
+
+
+def app_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+DATA_DIR = app_dir() / "data"
+LYRICS_DIR = DATA_DIR / "lyrics"
+SETTINGS_FILE = DATA_DIR / "settings.json"
+LOG_FILE = DATA_DIR / "app.log"
+
+DEFAULTS = {
+    "x": None,
+    "y": None,
+    "font_size": 36,
+    "show_translation": True,
+    "show_header": True,       # 歌词上方常驻显示「歌名 · 歌手」
+    "locked": False,
+    "visible": True,
+    # 按歌记忆的歌词偏移：{cache_key: 毫秒}，正数 = 歌词提前。不同音源的混音/前奏长度不同，每首歌单独记
+    "song_offsets": {},
+}
+
+
+def ensure_dirs() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    LYRICS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def load_settings() -> dict:
+    s = dict(DEFAULTS)
+    try:
+        if SETTINGS_FILE.exists():
+            raw = json.loads(SETTINGS_FILE.read_text("utf-8"))
+            if isinstance(raw, dict):
+                for k in DEFAULTS:
+                    if k in raw:
+                        s[k] = raw[k]
+    except Exception:
+        pass
+    if not isinstance(s.get("song_offsets"), dict):
+        s["song_offsets"] = {}
+    return s
+
+
+def save_settings(s: dict) -> None:
+    try:
+        ensure_dirs()
+        tmp = SETTINGS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(s, ensure_ascii=False, indent=2), "utf-8")
+        tmp.replace(SETTINGS_FILE)
+    except Exception:
+        pass
