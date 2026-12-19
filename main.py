@@ -82,7 +82,7 @@ class LyricsService(QObject):
     """后台抓歌词（缓存命中时同步返回）。"""
     loaded = Signal(str, object)
 
-    def request(self, title: str, artist: str, duration_ms: int, force: bool = False):
+    def request(self, title: str, artist: str, duration_ms: int, force: bool = False, album: str = ""):
         key = lyrics.cache_key(title, artist)
         if not force:
             cached = lyrics.load_cache(title, artist)
@@ -92,13 +92,14 @@ class LyricsService(QObject):
 
         def work():
             try:
-                data = lyrics.fetch_lyrics(title, artist, duration_ms)
+                data = lyrics.fetch_lyrics(title, artist, duration_ms, album)
                 if data is None:
+                    # 不缓存「暂无歌词」：之前缓存过一次失败后，换源/修正匹配也不会重新抓
                     out = {"v": lyrics.CACHE_VERSION, "title": title, "artist": artist,
                            "source": "", "lines": [], "not_found": True}
                 else:
                     out = data
-                lyrics.save_cache(title, artist, out)
+                    lyrics.save_cache(title, artist, out)
                 self.loaded.emit(key, out)
             except Exception as e:
                 logging.warning("获取歌词失败 %s - %s: %r", title, artist, e)
@@ -278,10 +279,10 @@ class Controller(QObject):
         except Exception:
             return 0
 
-    def on_track_changed(self, title: str, artist: str, duration_ms: int):
+    def on_track_changed(self, title: str, artist: str, duration_ms: int, album: str = ""):
         logging.info("切歌: %s - %s (%.0f ms)", title, artist, duration_ms)
         self.window.set_offset_ms(self._song_offset(lyrics.cache_key(title, artist)))
-        self.service.request(title, artist, duration_ms)
+        self.service.request(title, artist, duration_ms, album=album)
 
     def on_lyrics_loaded(self, key: str, data):
         title, artist = self.window.current_key()
@@ -399,7 +400,8 @@ class Controller(QObject):
             return
         lyrics.delete_cache(title, artist)
         self.window.set_loading()
-        self.service.request(title, artist, int(self.window.duration_ms()), force=True)
+        self.service.request(title, artist, int(self.window.duration_ms()),
+                             force=True, album=self.window.current_album())
 
     def reset_position(self):
         self.window.reset_position()

@@ -4,20 +4,24 @@
 
 > 非官方项目，与 Apple 公司无关，仅供个人学习与交流；请支持正版 Apple Music。
 
-当前版本：**R1.0.0**（正式版）
+当前版本：**R1.0.1**
+
+> R1.0.1 重点修复：热门歌曲无歌词（如《珊瑚海》）、合唱/双声部无法同屏显示、R&B 转音长音逐字对不上，以及修改分辨率/缩放后歌词窗卡死。
 
 ---
 
 ## 功能特性
 
-- **逐字卡拉 OK 高亮**：当前行每个字/词按自己的起止毫秒逐字点亮（已唱亮白、当前字线性填充、未唱半透明），英文歌按单词点亮
+- **逐字卡拉 OK 高亮**：按真实字级时间戳在字开始时整字点亮，长音/转音期间保持当前字直到下一个字真正开始（不再按字时长缓慢擦除），英文歌按单词点亮
+- **合唱双声部同屏**：优先读取 Apple Music 原生 TTML（AMLL TTML 词库），两个演唱人时间重叠时同时显示两行歌词；背景和声（`x-bg`）也会作为第二行同步显示；QQ QRC 回退时会自动剥离「男：/女：/合：」标注
 - **与 Apple Music 原生歌词同源的时钟**：只读挂接 Apple Music 播放引擎 `AMPLibraryAgent.exe` 中 CoreMedia 的 `CMTimebaseGetTime`，直接读内部 `CMTimebase` 播放位置（纳秒级 `value/timescale` + QPC 外推），不再受 SMTC 整秒量化误差影响
 - **自动兼容 / 回退**：
   - 内置 `capstone`，Apple Music 更新导致 `CoreMedia.dll` 函数序言变化时自动反汇编、定位 RIP 相对寻址并重定位跳板
   - 挂接失败（Apple Music 未运行、版本无法安全处理、权限不足等）自动退回 SMTC 整秒位置 + 单调钟估算的「兼容模式」，不崩溃不影响播放
   - 托盘菜单显示当前模式：`时钟模式：内部时钟（逐字高精度）` / `时钟模式：兼容模式（SMTC 估算）`
 - **顶部常驻歌名 · 歌手**：歌词上方一行小字（如「手写的从前 · 周杰伦」），可在菜单关闭
-- **多源歌词**：QQ 音乐 QRC（程序内纯 Python 解密，无需额外依赖）→ QQ 普通 LRC → LRCLIB → 网易云音乐 逐级回退；自动繁转简；按歌名/歌手/时长匹配版本；缓存到 `data/lyrics/`
+- **多源歌词**：Apple Music TTML（AMLL TTML 词库，经 iTunes 搜索反查曲目 ID）→ QQ 音乐 QRC（程序内纯 Python 解密，无需额外依赖）→ QQ 普通 LRC → LRCLIB → 网易云音乐 逐级回退；自动清洗 `(feat. xxx)` 等括号标题再搜索；自动繁转简与异体字归一；按歌名/歌手/专辑/时长匹配版本；缓存到 `data/lyrics/`（不再缓存「暂无歌词」失败结果）
+- **分辨率 / 缩放变化自恢复**：监听屏幕几何与 DPI 变化，自动重排、校正位置并重建分层窗口表面；另有绘制看门狗，改分辨率/缩放导致停止重绘时自动恢复
 - **歌词悬浮窗交互**：
   - 左键拖动移动（位置记忆）；双击锁定/解锁（锁定后鼠标穿透）；Ctrl + 滚轮调字号
   - 右键歌词或托盘红色「词」图标打开菜单：显示/隐藏、锁定、显示翻译、显示歌名/歌手、字号、歌词提前/延后 0.1 秒（按歌单独记忆）、当前歌偏移归零、重新搜索歌词、重置位置等
@@ -30,7 +34,7 @@
 
 ## 下载与使用
 
-1. 到本仓库 **Releases** 页面下载 `AppleMusicDesktopLyrics-R1.0.0.exe`（单文件，约 50 MB，免安装，不需要 Python；与本地构建的 `dist\AppleMusic桌面歌词R1.0.0.exe` 完全相同）
+1. 到本仓库 **Releases** 页面下载 `AppleMusicDesktopLyrics-R1.0.1.exe`（单文件，约 50 MB，免安装，不需要 Python；与本地构建的 `dist\AppleMusic桌面歌词R1.0.1.exe` 完全相同）
 2. 把 exe 放到**可写目录**（桌面、D 盘任意文件夹等；不要放 `Program Files`，否则设置和歌词缓存无法保存）
 3. 打开**微软商店版 Apple Music** 并登录，播放歌曲
 4. 双击 exe，托盘出现红色「词」图标，歌词窗出现在屏幕下方居中
@@ -63,8 +67,8 @@
 
 1. **歌曲信息**：Windows SMTC（`GlobalSystemMediaTransportControlsSessionManager`）读取 Apple Music 的歌名、歌手、专辑、时长、播放状态。
 2. **播放时钟**：Windows 版 Apple Music 的音频播放引擎在 `AMPLibraryAgent.exe` 进程里（`CoreMedia.dll`，Apple CoreMedia 移植）。程序在 `CMTimebaseGetTime` 入口做 inline hook：跳板保留原指令，调用原函数后把返回的 `CMTime`（`value/timescale`，timescale = 1e9）和 `QueryPerformanceCounter` 时间戳写进目标进程一小块共享内存；本程序每 20ms `ReadProcessMemory` 读取（用 seq 做防撕裂校验），用 `位置 + (当前 QPC − 样本 QPC)` 外推。暂停由 SMTC 状态判定并冻结在最后样本；切歌/拖动直接跟随样本；退出时恢复原入口字节并释放共享块；异常退出遗留的 hook 会被识别并复用。
-3. **歌词**：QQ 音乐接口搜索并按时长校验版本 → `GetPlayLyricInfo(qrc=1)` 取 QRC，纯 Python 解密（非标准 3DES + zlib）得到逐字时间轴；失败依序回退 QQ LRC / LRCLIB / 网易云；`zhconv` 繁转简；缓存到本地。
-4. **渲染**：PySide6 无边框透明置顶窗口，逐字计算高亮裁剪边界；分层窗口空白像素不接收鼠标事件，所以悬停检测用全局光标坐标轮询。
+3. **歌词**：先用 iTunes 搜索 + 歌名/歌手/专辑/时长匹配定位 Apple Music 曲目 ID，从 AMLL TTML 词库获取原生逐字歌词（含多演唱人 agent 与背景和声，支持双声部重叠同显）；词库没有时回退 QQ 音乐接口取 QRC（纯 Python 解密得到逐字时间轴），再依序回退 QQ LRC / LRCLIB / 网易云；`zhconv` 繁转简；缓存到本地。
+4. **渲染**：PySide6 无边框透明置顶窗口，按字开始时间整字点亮；时间重叠时最多同屏显示两行（合唱/和声）；监听屏幕几何/DPI 变化并带绘制看门狗；分层窗口空白像素不接收鼠标事件，所以悬停检测用全局光标坐标轮询。
 
 ---
 
@@ -92,13 +96,13 @@ python main.py
 build.bat
 ```
 
-关键参数：`--collect-all winrt --collect-all zhconv --collect-all capstone`（PyWinRT 投影表、zhconv 词典、capstone 本地库都是数据/二进制文件，漏了打包版会缺功能）；输出 `dist\AppleMusic桌面歌词R1.0.0.exe`。
+关键参数：`--collect-all winrt --collect-all zhconv --collect-all capstone`（PyWinRT 投影表、zhconv 词典、capstone 本地库都是数据/二进制文件，漏了打包版会缺功能）；输出 `dist\AppleMusic桌面歌词R1.0.1.exe`。
 
 ### 自测
 
 ```bat
-AppleMusic桌面歌词R1.0.0.exe --diag diag.txt        :: 自检 SMTC / zhconv / qrc_codec / capstone / 内部时钟 / 窗口控制 / 开机自启
-AppleMusic桌面歌词R1.0.0.exe --snapshot out.png --delay 8   :: 运行 8 秒后把歌词窗渲染成 PNG 再退出
+AppleMusic桌面歌词R1.0.1.exe --diag diag.txt        :: 自检 SMTC / zhconv / qrc_codec / capstone / 内部时钟 / 窗口控制 / 开机自启
+AppleMusic桌面歌词R1.0.1.exe --snapshot out.png --delay 8   :: 运行 8 秒后把歌词窗渲染成 PNG 再退出
 ```
 
 ---
@@ -111,7 +115,8 @@ AppleMusic桌面歌词R1.0.0.exe --snapshot out.png --delay 8   :: 运行 8 秒�
 | `overlay.py` | 歌词悬浮窗：逐字/整行卡拉 OK 绘制、歌名歌手行、悬停控制条、拖动、穿透、全局光标悬停检测 |
 | `amclock.py` | Apple Music 内部播放时钟：定位 `AMPLibraryAgent.exe`、PE 导出解析、inline hook `CoreMedia!CMTimebaseGetTime`、样本读取与 QPC 外推、capstone 动态序言分析、清理恢复 |
 | `smtc.py` | SMTC 后台线程（元数据/状态/进度 + 平滑估计）与 `SmtcControl`（上一首/播放暂停/下一首） |
-| `lyrics.py` | 歌词抓取（QQ QRC / QQ LRC / LRCLIB / 网易云）、版本匹配、繁转简、缓存 |
+| `lyrics.py` | 歌词抓取（Apple Music TTML / QQ QRC / QQ LRC / LRCLIB / 网易云）、版本匹配、繁转简、缓存 |
+| `ttml_codec.py` | Apple Music TTML 解析：逐字时间轴、多演唱人 agent、背景和声 `x-bg` |
 | `qrc_codec.py` | QQ 音乐 QRC 解密与逐字解析 |
 | `amwindow.py` | 隐藏 / 恢复 Apple Music 主窗口（`ShowWindow`） |
 | `autostart.py` | 开机自启注册表读写（HKCU Run） |
@@ -130,6 +135,7 @@ AppleMusic桌面歌词R1.0.0.exe --snapshot out.png --delay 8   :: 运行 8 秒�
 - 歌词内容来自第三方接口，版权归原权利人所有。
 
 ## 联系方式:QQ3028125708 
+
 ## License
 
 [MIT](LICENSE)

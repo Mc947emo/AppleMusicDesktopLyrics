@@ -15,14 +15,16 @@ import html
 import json
 import re
 import ssl
+import urllib.error
 import urllib.parse
 import urllib.request
 
 import config
 import qrc_codec
+import ttml_codec
 
-# 缓存结构版本：旧版（只有行级 [[ms,text,trans]]）的缓存直接作废，重新走 QRC 逐字源
-CACHE_VERSION = 2
+# 缓存结构版本：3 = 新增 Apple Music TTML（支持合唱双声部重叠）与 QRC 声部字段
+CACHE_VERSION = 3
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -65,9 +67,38 @@ _BRACKET_RE = re.compile(r"[\(（\[【].*?[\)）\]】]")
 _PUNCT_RE = re.compile(r"[\s\-_·•.,，。!！?？'\"“”‘’~～&/\\|:：;；]+")
 
 
+_VARIANT_FIXES = {"晩": "晚"}
+
+
 def _norm(s: str) -> str:
+    """比较用归一化：去括号内容、转小写、统一异体字、去标点与空白。"""
     s = _BRACKET_RE.sub(" ", s or "").lower()
-    return _PUNCT_RE.sub(" ", s).strip()
+    for a, b in _VARIANT_FIXES.items():
+        s = s.replace(a, b)
+    s = _PUNCT_RE.sub(" ", s)
+    return re.sub(r"\s+", "", s).strip()
+
+
+def _norm_s(s: str) -> str:
+    """比较用归一化：先转简体，避免「周杰倫 / 周杰伦」「雨下一整晩 / 晚」这类差异。"""
+    return _norm(_to_simplified(s or ""))
+
+
+def _search_title(title: str) -> str:
+    """把歌名清洗成搜索关键词：去掉 (feat. xxx)/(Live)/(电影主题曲) 等括号内容。
+
+    Apple Music 给《珊瑚海》的标题是「珊瑚海 (feat. 梁心颐)」，
+    直接拿去搜 QQ 音乐 smartbox 会返回空结果（R1.0.0 就是这么丢词的）。
+    """
+    raw = title or ""
+    s = _BRACKET_RE.sub(" ", raw)
+    s = re.sub(r"[·•．.]", " ", s)
+    for a, b in _VARIANT_FIXES.items():
+        s = s.replace(a, b)
+    s = re.sub(r"\s+", " ", s).strip(" -–—·.")
+    if not s:
+        s = re.sub(r"\s+", " ", raw).strip()
+    return s
 
 
 def clean_artist(artist: str) -> str:
@@ -81,19 +112,29 @@ def clean_artist(artist: str) -> str:
     return a
 
 
+def _primary_artist(artist: str) -> str:
+    """取第一顺位歌手作为搜索词（「周杰伦 & 五月天 阿信」→「周杰伦」）。"""
+    raw = clean_artist(artist)
+    parts = re.split(r"\s*(?:&|/|、|,|，|feat\.?|ft\.?|×|with)\s*", raw, flags=re.I)
+    for p in parts:
+        if p.strip():
+            return p.strip()
+    return raw
+
+
 def _artist_tokens(artist: str) -> list[str]:
     raw = clean_artist(artist)
-    parts = re.split(r"\s*(?:&|/|、|,|，|feat\.?|ft\.?|×|x)\s*", raw, flags=re.I)
+    parts = re.split(r"\s*(?:&|/|、|,|，|feat\.?|ft\.?|×|x|with)\s*", raw, flags=re.I)
     out = []
     for p in parts:
-        n = _norm(p)
+        n = _norm_s(p)
         if n and n not in out:
             out.append(n)
     return out
 
 
 def _artist_match(tokens: list[str], cand_artist: str) -> bool:
-    c = _norm(cand_artist)
+    c = _norm_s(cand_artist)
     if not c or not tokens:
         return False
     for t in tokens:
@@ -198,14 +239,14 @@ def _attach_translation(lines: list[tuple[int, str]], trans_text: str) -> list[l
 def _pick_lrclib(arr, title: str, artist: str, duration_s: float | None, require_artist: bool):
     if not isinstance(arr, list):
         return None
-    tnorm = _norm(title)
+    tnorm = _norm_s(title)
     tokens = _artist_tokens(artist)
     best, best_score = None, 0
     for it in arr:
         synced = (it.get("syncedLyrics") or "").strip()
         if not synced:
             continue
-        ctitle = _norm(it.get("trackName") or "")
+        ctitle = _norm_s(it.get("trackName") or "")
         if not ctitle or (ctitle != tnorm and tnorm not in ctitle and ctitle not in tnorm):
             continue
         am = _artist_match(tokens, it.get("artistName") or "")
@@ -227,37 +268,41 @@ def _pick_lrclib(arr, title: str, artist: str, duration_s: float | None, require
         return None
     # 没对上歌手时，只有标题完全一致才接受（防止同名翻唱）
     if tokens and not _artist_match(tokens, best.get("artistName") or ""):
-        if _norm(best.get("trackName") or "") != tnorm:
+        if _norm_s(best.get("trackName") or "") != tnorm:
             return None
     return {"source": "LRCLIB", "lyric": best["syncedLyrics"], "trans": ""}
 
 
-def _search_lrclib(title: str, artist: str, duration_s: float | None):
-    params = {"track_name": title, "artist_name": artist}
-    arr = _get_json("https://lrclib.net/api/search?" + urllib.parse.urlencode(params), timeout=8)
+def _search_lrclib(title: str, artist: str, duration_s: float | None, album: str = ""):
+    stitle = _search_title(title)
+    params = {"track_name": stitle, "artist_name": clean_artist(artist)}
+    try:
+        arr = _get_json("https://lrclib.net/api/search?" + urllib.parse.urlencode(params), timeout=8)
+    except Exception:
+        arr = []
     r = _pick_lrclib(arr, title, artist, duration_s, require_artist=False)
     if r:
         return r
     # 歌手字段对不上（比如合唱、多艺人写法）时只按歌名搜，但强校验歌手
     arr = _get_json(
-        "https://lrclib.net/api/search?" + urllib.parse.urlencode({"track_name": title}),
+        "https://lrclib.net/api/search?" + urllib.parse.urlencode({"track_name": stitle}),
         timeout=8,
     )
     return _pick_lrclib(arr, title, artist, duration_s, require_artist=True)
 
 
-def _search_netease(title: str, artist: str, duration_s: float | None):
-    q = f"{title} {artist}".strip()
+def _search_netease(title: str, artist: str, duration_s: float | None, album: str = ""):
+    q = f"{_search_title(title)} {_primary_artist(artist)}".strip()
     url = "https://music.163.com/api/search/get/web?" + urllib.parse.urlencode(
         {"s": q, "type": 1, "limit": 10, "offset": 0}
     )
     j = _get_json(url, {"Referer": "https://music.163.com/"}, timeout=8)
     songs = (j.get("result") or {}).get("songs") or []
-    tnorm = _norm(title)
+    tnorm = _norm_s(title)
     tokens = _artist_tokens(artist)
     best, best_score = None, 0
     for s in songs:
-        if _norm(s.get("name") or "") != tnorm:
+        if _norm_s(s.get("name") or "") != tnorm:
             continue
         names = "/".join(a.get("name", "") for a in (s.get("artists") or []))
         if tokens and not _artist_match(tokens, names):
@@ -278,6 +323,165 @@ def _search_netease(title: str, artist: str, duration_s: float | None):
     if not _TIME_TAG.search(lrc):
         return None
     return {"source": "网易云音乐", "lyric": lrc, "trans": tlrc if tlrc.strip() else ""}
+
+
+# ---------------------------------------------------------------- Apple Music TTML（合唱/背景和声）
+
+# AMLL TTML 词库保存 Apple Music 原生 TTML：逐字时间轴 + 多演唱人 agent + 背景和声，
+# 合唱曲里两个声部时间重叠时能拿到两行同时进行的歌词（QQ QRC 会把它们压成先后两行并加「男：/女：」）。
+_ITUNES_SEARCH = "https://itunes.apple.com/search?"
+_ITUNES_COUNTRIES = ("tw", "us")
+_AMLL_HOSTS = (
+    "https://raw.githubusercontent.com/Steve-xmh/amll-ttml-db/main/am-lyrics/{aid}.ttml",
+    "https://fastly.jsdelivr.net/gh/Steve-xmh/amll-ttml-db@main/am-lyrics/{aid}.ttml",
+)
+_AMLL_VERSION_RE = re.compile(
+    r"(live|演唱会|演唱會|现场|現場|伴奏|纯音乐|純音樂|钢琴|鋼琴|piano|cover|翻唱|remix|dj|"
+    r"instrumental|karaoke|卡拉ok|8d|加速|降调|升调|片段|demo)", re.I)
+
+
+def _itunes_search(term: str, country: str):
+    params = {"term": term, "entity": "song", "country": country, "limit": 12}
+    try:
+        j = _get_json(_ITUNES_SEARCH + urllib.parse.urlencode(params), timeout=4.0)
+    except Exception:
+        return None      # 网络异常与「搜到 0 条」区分开：异常时尽快退回 QQ 源
+    if not isinstance(j, dict):
+        return []
+    return j.get("results") or []
+
+
+def _itunes_score(it: dict, title: str, artist: str, album: str,
+                  duration_s: float | None) -> float:
+    cname = str(it.get("trackName") or "")
+    tnorm = _norm_s(title)
+    if not tnorm or _norm_s(cname) != tnorm:
+        return 0.0
+    tokens = _artist_tokens(artist)
+    if tokens and not _artist_match(tokens, str(it.get("artistName") or "")):
+        return 0.0
+    score = 10.0 + (5.0 if tokens else 0.0)
+    raw_cmp = _to_simplified(cname + " " + str(it.get("collectionName") or ""))
+    target_cmp = _to_simplified(title or "")
+    if _AMLL_VERSION_RE.search(raw_cmp) and not _AMLL_VERSION_RE.search(target_cmp):
+        score -= 8.0
+    try:
+        dur_ms = float(it.get("trackTimeMillis") or 0)
+    except Exception:
+        dur_ms = 0.0
+    if duration_s and dur_ms:
+        diff = abs(dur_ms / 1000.0 - duration_s)
+        if diff <= 3:
+            score += 6.0
+        elif diff <= 8:
+            score += 3.0
+        elif diff <= 20:
+            score += 1.0
+        elif diff > 45:
+            score -= 4.0
+    if album:
+        ca = _norm_s(str(it.get("collectionName") or ""))
+        ta = _norm_s(album)
+        if ca and ta and (ca == ta or ta in ca or ca in ta):
+            score += 4.0
+    return score
+
+
+def _itunes_find_id(title: str, artist: str, album: str = "",
+                    duration_s: float | None = None):
+    """用 iTunes 搜索反查 Apple Music 曲目 ID（AMLL TTML 词库按这个 ID 存文件）。"""
+    st = _search_title(title)
+    if not st:
+        return None
+    primary = _primary_artist(artist)
+    full = clean_artist(artist)
+    queries = []
+    for q in (f"{st} {primary}".strip(), f"{st} {full}".strip(), st):
+        if q and q not in queries:
+            queries.append(q)
+    for ci, country in enumerate(_ITUNES_COUNTRIES):
+        best_score, best_id = 0.0, None
+        net_failed = False
+        for qi, q in enumerate(queries):
+            # tw 最多试 3 种查询；us 只试第一种，避免网络慢时拖太久
+            if ci > 0 and qi >= 1:
+                break
+            res = _itunes_search(q, country)
+            if res is None:
+                net_failed = True
+                break
+            for it in res:
+                if not isinstance(it, dict) or not it.get("trackId"):
+                    continue
+                sc = _itunes_score(it, title, artist, album, duration_s)
+                if sc > best_score:
+                    best_score, best_id = sc, str(it.get("trackId"))
+            if best_score >= 14.0:
+                break
+        if best_id and best_score >= 12.0:
+            return best_id
+        if net_failed:
+            return None
+    return None
+
+
+def _fetch_amll_ttml(aid: str):
+    for tpl in _AMLL_HOSTS:
+        url = tpl.format(aid=aid)
+        try:
+            raw = _get(url, timeout=4.5)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None      # 词库里没有这首，换镜像也没用
+            continue
+        except Exception:
+            continue
+        if raw:
+            return raw.decode("utf-8", "replace")
+    return None
+
+
+def _search_amll(title: str, artist: str, duration_s: float | None, album: str = ""):
+    aid = _itunes_find_id(title, artist, album, duration_s)
+    if not aid:
+        return None
+    ttml = _fetch_amll_ttml(aid)
+    if not ttml:
+        return None
+    try:
+        raw_lines = ttml_codec.parse_ttml(ttml)
+    except Exception:
+        return None
+    lines = []
+    for ln in raw_lines:
+        text = _to_simplified(str(ln.get("text") or "")).strip()
+        if not text or _is_qq_credit(text):
+            continue
+        tr = _to_simplified(str(ln.get("tr") or "")).strip()
+        words = ln.get("w")
+        if isinstance(words, list) and words:
+            clean = []
+            for w in words:
+                if isinstance(w, (list, tuple)) and len(w) >= 3:
+                    wt = _to_simplified(str(w[2]))
+                    if wt:
+                        try:
+                            clean.append([int(w[0]), int(max(w[1], w[0])), wt])
+                        except Exception:
+                            continue
+            words = clean or None
+        else:
+            words = None
+        lines.append({
+            "t": int(ln.get("t") or 0),
+            "e": int(max(int(ln.get("e") or 0), int(ln.get("t") or 0))),
+            "text": text, "tr": tr, "w": words,
+            "agent": str(ln.get("agent") or ""),
+            "bg": bool(ln.get("bg")),
+        })
+    if not lines:
+        return None
+    return {"source": "Apple Music TTML", "kind": "word", "lines": lines}
 
 
 # ---------------------------------------------------------------- QQ 音乐 QRC（逐字）
@@ -304,6 +508,40 @@ def _is_qq_credit(text: str) -> bool:
     if not s:
         return True
     return bool(_CREDIT_RE.match(s) or _QQ_CREDIT_CN_RE.match(s) or _QQ_CREDIT_EN_RE.match(s))
+
+
+# QQ QRC 的合唱标注：单独成行的「男：」「女：」「合：」，以及行首的「男：歌词」
+_QQ_ROLE_ONLY_RE = re.compile(r"^(男声|女声|男歌手|女歌手|男生|女生|男|女|合|合唱)\s*[:：]?$")
+_QQ_ROLE_PREFIX_RE = re.compile(r"^(男声|女声|男歌手|女歌手|男生|女生|男|女|合|合唱)\s*[:：]\s*(.+)$")
+
+
+def _role_code(label: str) -> str:
+    s = (label or "").strip()
+    if s.startswith("女"):
+        return "女"
+    if s.startswith("男"):
+        return "男"
+    if s.startswith("合"):
+        return "合"
+    return ""
+
+
+def _strip_word_prefix(words: list, n_chars: int) -> list:
+    """从逐字列表开头去掉 n 个字符（用于剥离「男：」前缀但保留逐字时间）。"""
+    out = []
+    remain = int(n_chars)
+    for ws, we, wt in words:
+        if remain <= 0:
+            out.append([ws, we, wt])
+            continue
+        if len(wt) <= remain:
+            remain -= len(wt)
+            continue
+        out.append([ws, we, wt[remain:]])
+        remain = 0
+    while out and not out[0][2].strip():
+        out.pop(0)
+    return out
 
 
 def _qq_smartbox(key: str):
@@ -337,33 +575,51 @@ def _qq_song_detail(mid: str):
 
 def _qq_pick_song(title: str, artist: str, duration_s: float | None):
     """smartbox 搜歌 + 单曲详情校验时长，返回最匹配的 songmid；没把握返回 None。"""
-    tnorm = _norm(title)
+    tnorm = _norm_s(title)
     tokens = _artist_tokens(artist)
-    items = _qq_smartbox(f"{title} {artist}".strip())
+    # Apple Music 歌名常带 "(feat. 梁心颐)" 之类后缀，直接搜 smartbox 会返回空；
+    # 所以先用去括号的搜索歌名 + 第一歌手搜，找不到再退到完整歌手、纯歌名。
+    st = _search_title(title)
+    primary = _primary_artist(artist)
+    full = clean_artist(artist)
+    queries = []
+    for q in (f"{st} {primary}".strip(), f"{st} {full}".strip(), st):
+        if q and q not in queries:
+            queries.append(q)
+
     scored = []
     seen = set()
-    for it in items[:12]:
-        if not isinstance(it, dict):
-            continue
-        mid = str(it.get("mid") or "")
-        if not mid or mid in seen:
-            continue
-        cname = _norm(str(it.get("name") or ""))
-        if not cname:
-            continue
-        if cname == tnorm:
-            score = 6.0
-        elif tnorm and (tnorm in cname or cname in tnorm):
-            score = 2.0
-        else:
-            continue
-        singer = str(it.get("singer") or "")
-        if tokens:
-            if not _artist_match(tokens, singer):
+    for q in queries:
+        try:
+            items = _qq_smartbox(q)
+        except Exception:
+            items = []
+        added = 0
+        for it in items[:12]:
+            if not isinstance(it, dict):
                 continue
-            score += 5.0
-        seen.add(mid)
-        scored.append((score, mid, singer))
+            mid = str(it.get("mid") or "")
+            if not mid or mid in seen:
+                continue
+            cname = _norm_s(str(it.get("name") or ""))
+            if not cname:
+                continue
+            if cname == tnorm:
+                score = 6.0
+            elif tnorm and (tnorm in cname or cname in tnorm):
+                score = 2.0
+            else:
+                continue
+            singer = str(it.get("singer") or "")
+            if tokens:
+                if not _artist_match(tokens, singer):
+                    continue
+                score += 5.0
+            seen.add(mid)
+            scored.append((score, mid, singer))
+            added += 1
+        if added:
+            break
     scored.sort(key=lambda x: -x[0])
     cands = scored[:3]
     if not cands:
@@ -388,7 +644,7 @@ def _qq_pick_song(title: str, artist: str, duration_s: float | None):
                     score += 2.0
                 elif diff > 20:
                     score -= 3.0
-            if _norm(det["name"]) == tnorm:
+            if _norm_s(det["name"]) == tnorm:
                 score += 1.0
         if best is None or score > best[0]:
             best = (score, mid)
@@ -410,7 +666,7 @@ def _qq_play_lyric(mid: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _qq_word_lines(data: dict):
+def _qq_word_lines(data: dict, title: str = ""):
     """把 musicu 返回的加密 QRC 解成逐字歌词行；失败返回 None。"""
     lyric = str(data.get("lyric") or "")
     if not lyric:
@@ -448,7 +704,8 @@ def _qq_word_lines(data: dict):
     tr_keys = sorted(tr_map)
 
     lines = []
-    for line_start, line_end, words, _is_bg in parsed:
+    pending_role = ""
+    for line_start, line_end, words, is_bg in parsed:
         clean_words = []
         for ws, we, wt in words:
             wt = _to_simplified(str(wt))
@@ -463,6 +720,27 @@ def _qq_word_lines(data: dict):
         text = "".join(w[2] for w in clean_words)
         if _is_qq_credit(text):
             continue
+        stripped_text = text.strip()
+        # QQ QRC 第 0 行常是「歌名 - 歌手」的元数据行，不该当歌词显示
+        if (int(line_start) == 0 and title and " - " in stripped_text
+                and _norm_s(stripped_text).startswith(_norm_s(title))):
+            continue
+        # 「男：」「女：」「合：」是 QQ 的声部标注，不是歌词：不单独占一行，只记给下一句
+        rm = _QQ_ROLE_ONLY_RE.match(stripped_text)
+        if rm and not is_bg:
+            pending_role = _role_code(rm.group(1))
+            continue
+        role = pending_role
+        pending_role = ""
+        pm = _QQ_ROLE_PREFIX_RE.match(text.lstrip())
+        if pm:
+            role = _role_code(pm.group(1))
+            lead_ws = len(text) - len(text.lstrip())
+            prefix_len = lead_ws + len(pm.group(1)) + (len(text.lstrip()) - len(pm.group(2).lstrip()))
+            clean_words = _strip_word_prefix(clean_words, prefix_len)
+            if not clean_words:
+                continue
+            text = "".join(w[2] for w in clean_words)
         tr = ""
         if tr_keys:
             i = bisect.bisect_left(tr_keys, line_start)
@@ -474,8 +752,12 @@ def _qq_word_lines(data: dict):
                         best = (d, tr_keys[jj])
             if best is not None:
                 tr = tr_map[best[1]]
-        lines.append({"t": int(line_start), "e": int(max(line_end, line_start)),
-                      "text": text, "tr": tr, "w": clean_words})
+        item = {"t": int(line_start), "e": int(max(line_end, line_start)),
+                "text": text, "tr": tr, "w": clean_words,
+                "bg": bool(is_bg)}
+        if role:
+            item["role"] = role
+        lines.append(item)
     return lines or None
 
 
@@ -489,7 +771,7 @@ def _qq_lrc(mid: str):
             html.unescape(str(j.get("trans") or "")))
 
 
-def _search_qq(title: str, artist: str, duration_s: float | None):
+def _search_qq(title: str, artist: str, duration_s: float | None, album: str = ""):
     mid = _qq_pick_song(title, artist, duration_s)
     if not mid:
         return None
@@ -497,7 +779,7 @@ def _search_qq(title: str, artist: str, duration_s: float | None):
         data = _qq_play_lyric(mid)
     except Exception:
         data = {}
-    lines = _qq_word_lines(data) if data else None
+    lines = _qq_word_lines(data, title) if data else None
     if lines:
         return {"source": "QQ音乐QRC", "kind": "word", "lines": lines}
     # 这首歌没有逐字 QRC 时，退而用 QQ 的普通 LRC
@@ -510,19 +792,22 @@ def _search_qq(title: str, artist: str, duration_s: float | None):
     return {"source": "QQ音乐", "kind": "line", "lyric": lrc, "trans": trans}
 
 
-def fetch_lyrics(title: str, artist: str, duration_ms: float = 0):
-    """返回 {"v", "source", "lines": [{"t","e","text","tr","w"}, ...]}；确无歌词返回 None；网络异常抛出。
+def fetch_lyrics(title: str, artist: str, duration_ms: float = 0, album: str = ""):
+    """返回 {"v", "source", "lines": [{"t","e","text","tr","w",...}, ...]}；确无歌词返回 None；网络异常抛出。
 
     w（逐字时间轴）为 [[word_start_ms, word_end_ms, 文本], ...] 或 None（逐行 LRC 源）。
+    行里可能带 bg=True（背景和声）与 agent/role（演唱人），用于合唱时同时显示两行。
     """
     artist_disp = clean_artist(artist)
     dur_s = (duration_ms / 1000.0) if duration_ms else None
     res = None
     responded = False
     last_err = None
-    for fn in (_search_qq, _search_lrclib, _search_netease):
+    # 优先 Apple Music 原生 TTML：逐字最准、合唱重叠与背景和声都在；
+    # 词库没有时退回 QQ QRC（逐字）→ QQ LRC → LRCLIB → 网易云
+    for fn in (_search_amll, _search_qq, _search_lrclib, _search_netease):
         try:
-            r = fn(title, artist_disp, dur_s)
+            r = fn(title, artist_disp, dur_s, album)
             responded = True
             if r:
                 res = r
@@ -566,7 +851,8 @@ def load_cache(title: str, artist: str):
         p = cache_path(title, artist)
         if p.exists():
             d = json.loads(p.read_text("utf-8"))
-            if isinstance(d, dict) and "lines" in d and d.get("v") == CACHE_VERSION:
+            if (isinstance(d, dict) and d.get("lines") and not d.get("not_found")
+                    and d.get("v") == CACHE_VERSION):
                 return d
     except Exception:
         pass
@@ -575,6 +861,9 @@ def load_cache(title: str, artist: str):
 
 def save_cache(title: str, artist: str, data: dict) -> None:
     try:
+        # 不缓存「暂无歌词」：网络抖动或匹配失败一次后，换源/修好后不该永远读旧失败结果
+        if not isinstance(data, dict) or data.get("not_found") or data.get("error") or not data.get("lines"):
+            return
         config.ensure_dirs()
         p = cache_path(title, artist)
         p.write_text(json.dumps(data, ensure_ascii=False), "utf-8")

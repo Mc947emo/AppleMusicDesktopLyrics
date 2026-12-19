@@ -2,9 +2,10 @@
 """桌面歌词悬浮窗：透明、无边框、置顶、可拖动、可鼠标穿透。"""
 import bisect
 import ctypes
+import logging
 import time
 
-from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, Signal
+from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QEvent, Signal
 from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QPainter,
                            QPainterPath, QPen)
 from PySide6.QtWidgets import QApplication, QWidget
@@ -34,7 +35,7 @@ MODE_TEXT = {
 
 
 class LyricsWindow(QWidget):
-    track_changed = Signal(str, str, int)   # 歌名, 歌手, 时长(ms)
+    track_changed = Signal(str, str, int, str)   # 歌名, 歌手, 时长(ms), 专辑
     menu_requested = Signal()
     settings_dirty = Signal()
     lock_toggled = Signal(bool)
@@ -54,6 +55,7 @@ class LyricsWindow(QWidget):
         self._status = "none"
         self._title = ""
         self._artist = ""
+        self._album = ""
         self._duration_ms = 0.0
         self._anchor_ms = 0.0
         self._anchor_t = time.monotonic()
@@ -61,10 +63,12 @@ class LyricsWindow(QWidget):
         self._clock = None   # InternalClock；提供 get_position_ms()，None 时回退 SMTC 估计
 
         self._mode = "idle"      # idle / loading / notfound / error / ready
-        # 每行: [start_ms, end_ms, text, trans, words_or_None]
-        # words: [[word_start_ms, word_end_ms, 文本], ...]（QRC 逐字时间轴；逐行 LRC 源为 None）
-        self._lines: list[list] = []
+        # 每行 dict：{t, e, text, tr, w, bg, agent, role}
+        # w: [[word_start_ms, word_end_ms, 文本], ...]（QRC/TTML 逐字时间轴；逐行 LRC 源为 None）
+        # bg=True 为背景和声；agent/role 标记合唱声部；时间重叠时同时显示两行
+        self._lines: list[dict] = []
         self._times: list[int] = []
+        self._has_overlap = False
 
         self._drag_offset = None
         self._moved = False
@@ -75,8 +79,21 @@ class LyricsWindow(QWidget):
         self._pressed_btn = None
         self.setMouseTracking(True)
 
+        # 分辨率 / 缩放变化恢复与绘制看门狗
+        self._last_paint_t = time.monotonic()
+        self._last_recover_t = 0.0
+        self._connected_screens: set[int] = set()
+        self._app_signals_hooked = False
+        self._window_hooked = False
+        self._rebuilding_surface = False
+        self._display_timer = QTimer(self)
+        self._display_timer.setSingleShot(True)
+        self._display_timer.setInterval(300)
+        self._display_timer.timeout.connect(self._on_display_changed)
+
         self._apply_flags()
         self._relayout()
+        self._hook_display_signals()
 
         self._timer = QTimer(self)
         self._timer.setInterval(40)   # 25 fps
@@ -89,6 +106,106 @@ class LyricsWindow(QWidget):
         self._hover_timer.setInterval(40)
         self._hover_timer.timeout.connect(self._poll_hover)
         self._hover_timer.start()
+
+    # ------------------------------------------------------------ 显示变化（分辨率 / 缩放）
+
+    def _hook_display_signals(self):
+        app = QApplication.instance()
+        if app is None:
+            return
+        if not self._app_signals_hooked:
+            self._app_signals_hooked = True
+            for name in ("screenAdded", "screenRemoved", "primaryScreenChanged"):
+                sig = getattr(app, name, None)
+                if sig is not None:
+                    try:
+                        sig.connect(self._schedule_display_refresh)
+                    except Exception:
+                        pass
+        try:
+            for scr in QApplication.screens():
+                self._hook_screen(scr)
+        except Exception:
+            pass
+
+    def _hook_screen(self, scr):
+        if scr is None:
+            return
+        key = id(scr)
+        if key in self._connected_screens:
+            return
+        self._connected_screens.add(key)
+        for name in ("geometryChanged", "availableGeometryChanged",
+                     "logicalDotsPerInchChanged", "physicalDotsPerInchChanged"):
+            sig = getattr(scr, name, None)
+            if sig is not None:
+                try:
+                    sig.connect(self._schedule_display_refresh)
+                except Exception:
+                    pass
+
+    def _schedule_display_refresh(self, *args):
+        """分辨率 / 缩放变化后延迟合并多次事件，再重排并重建分层窗口表面。"""
+        if self._rebuilding_surface:
+            return
+        try:
+            self._display_timer.start()
+        except Exception:
+            pass
+
+    def _on_window_screen_changed(self, scr):
+        self._hook_screen(scr)
+        self._schedule_display_refresh()
+
+    def _force_surface_rebuild(self):
+        """隐藏再重建原生窗口：Windows 改分辨率/缩放后 DWM 分层表面可能不再刷新，
+        重新走一遍 setWindowFlags + show 可强制 Qt 重建 HWND 表面。"""
+        if not self.isVisible() or self._rebuilding_surface:
+            return
+        self._rebuilding_surface = True
+        try:
+            self._apply_flags()
+            self.show()
+            self._apply_click_through(self._locked)
+            self.raise_()
+        except Exception as e:
+            logging.warning("重建悬浮窗表面失败: %r", e)
+        finally:
+            self._rebuilding_surface = False
+        self._last_paint_t = time.monotonic()
+        self.update()
+
+    def _on_display_changed(self):
+        if not self.isVisible() or self._rebuilding_surface:
+            return
+        logging.info("检测到分辨率/缩放变化：重新排版并重建歌词窗表面")
+        self._hook_display_signals()
+        self._relayout()
+        self._clamp_to_screen()
+        self._force_surface_rebuild()
+
+    def showEvent(self, e):
+        self._last_paint_t = time.monotonic()
+        self._hook_display_signals()
+        wh = self.windowHandle()
+        if wh is not None and not self._window_hooked:
+            try:
+                wh.screenChanged.connect(self._on_window_screen_changed)
+                self._window_hooked = True
+            except Exception:
+                pass
+        super().showEvent(e)
+
+    def changeEvent(self, e):
+        et = e.type()
+        screen_types = set()
+        for name in ("ScreenChangeInternal", "DevicePixelRatioChange", "OrientationChange"):
+            v = getattr(QEvent.Type, name, None)
+            if v is not None:
+                screen_types.add(v)
+        if et in screen_types:
+            self._schedule_display_refresh()
+        super().changeEvent(e)
 
     # ------------------------------------------------------------ 窗口标志 / 穿透
 
@@ -156,6 +273,9 @@ class LyricsWindow(QWidget):
             hdr_px = max(13, int(fs * 0.50))
             header_block = int(hdr_px * 1.5) + int(fs * 0.22)
         h = 26 + header_block + cur_h + gap1 + trans_h + gap2 + next_h + 26
+        if self._has_overlap:
+            # 合唱/背景和声歌曲：预留第二个活动行（及可能的翻译）的高度，重叠时同屏显示两行
+            h += cur_h + gap1 + trans_h
         return w, h
 
     def _relayout(self):
@@ -237,6 +357,9 @@ class LyricsWindow(QWidget):
     def current_key(self):
         return self._title, self._artist
 
+    def current_album(self) -> str:
+        return self._album
+
     def duration_ms(self) -> float:
         return self._duration_ms
 
@@ -254,16 +377,17 @@ class LyricsWindow(QWidget):
     def set_loading(self):
         self._lines = []
         self._times = []
+        self._has_overlap = False
         self._mode = "loading"
         self.update()
 
     @staticmethod
     def _normalize_lines(raw_lines):
         """兼容两种格式：
-        - 新版 dict：{"t", "e", "text", "tr", "w"}
-        - 旧版 list：[start_ms, text, trans]
-        统一成 [start_ms, end_ms, text, trans, words_or_None]。"""
-        out: list[list] = []
+        - 新版 dict：{"t", "e", "text", "tr", "w", "bg", "agent", "role"}
+        - 旧版 list：[start_ms, text, trans] 或 [start_ms, end_ms, text, trans, words]
+        统一成 dict：{t, e, text, tr, w, bg, agent, role}。"""
+        out: list[dict] = []
         for item in raw_lines or []:
             if isinstance(item, dict):
                 try:
@@ -273,6 +397,9 @@ class LyricsWindow(QWidget):
                     continue
                 text = str(item.get("text", "") or "")
                 tr = str(item.get("tr", "") or "")
+                bg = bool(item.get("bg", False))
+                agent = str(item.get("agent", "") or "")
+                role = str(item.get("role", "") or "")
                 words = None
                 raw_w = item.get("w")
                 if isinstance(raw_w, list) and raw_w:
@@ -280,7 +407,7 @@ class LyricsWindow(QWidget):
                     for w in raw_w:
                         if isinstance(w, (list, tuple)) and len(w) >= 3 and str(w[2]):
                             try:
-                                words.append([int(w[0]), int(w[1]), str(w[2])])
+                                words.append([int(w[0]), int(max(w[1], w[0])), str(w[2])])
                             except Exception:
                                 continue
                     words.sort(key=lambda x: (x[0], x[1]))
@@ -288,44 +415,89 @@ class LyricsWindow(QWidget):
                         words = None
             elif isinstance(item, (list, tuple)) and len(item) >= 2:
                 try:
-                    t = int(item[0])
+                    if len(item) >= 5:
+                        t, e = int(item[0]), int(item[1])
+                        text, tr = str(item[2]), str(item[3] or "")
+                        raw_w = item[4]
+                        words = None
+                        if isinstance(raw_w, list) and raw_w:
+                            words = []
+                            for w in raw_w:
+                                if isinstance(w, (list, tuple)) and len(w) >= 3 and str(w[2]):
+                                    try:
+                                        words.append([int(w[0]), int(max(w[1], w[0])), str(w[2])])
+                                    except Exception:
+                                        continue
+                            words.sort(key=lambda x: (x[0], x[1]))
+                            if not words:
+                                words = None
+                    else:
+                        t = int(item[0])
+                        e = 0
+                        text = str(item[1])
+                        tr = str(item[2]) if len(item) > 2 and item[2] else ""
+                        words = None
                 except Exception:
                     continue
-                e = 0
-                text = str(item[1])
-                tr = str(item[2]) if len(item) > 2 and item[2] else ""
-                words = None
+                bg = False
+                agent = ""
+                role = ""
             else:
                 continue
             if not text and not words:
                 continue
-            out.append([t, e, text, tr, words])
+            out.append({"t": t, "e": e, "text": text, "tr": tr, "w": words,
+                        "bg": bg, "agent": agent, "role": role})
 
+        out.sort(key=lambda x: (x["t"], 1 if x["bg"] else 0))
         for i, ln in enumerate(out):
-            if ln[1] <= ln[0]:
-                nxt_t = out[i + 1][0] if i + 1 < len(out) else 0
-                ln[1] = nxt_t if nxt_t > ln[0] else ln[0] + 4000
+            if ln["e"] <= ln["t"]:
+                nxt_t = 0
+                for j in range(i + 1, len(out)):
+                    if out[j]["t"] > ln["t"]:
+                        nxt_t = out[j]["t"]
+                        break
+                ln["e"] = nxt_t if nxt_t > ln["t"] else ln["t"] + 4000
         return out
 
+    @staticmethod
+    def _compute_overlap(lines: list[dict]) -> bool:
+        """是否存在时间重叠（合唱双声部/背景和声），用于决定是否预留第二行高度。"""
+        latest_end = -1
+        for ln in lines:
+            if ln["t"] < latest_end - 50:
+                return True
+            if ln["e"] > latest_end:
+                latest_end = ln["e"]
+        return False
+
     def set_lyrics(self, data):
+        old_multi = self._has_overlap
         if not isinstance(data, dict) or data.get("error"):
             self._lines = []
             self._times = []
+            self._has_overlap = False
             self._mode = "error"
         elif data.get("lines"):
             lines = self._normalize_lines(data["lines"])
             if lines:
                 self._lines = lines
-                self._times = [x[0] for x in lines]
+                self._times = [x["t"] for x in lines]
+                self._has_overlap = self._compute_overlap(lines)
                 self._mode = "ready"
             else:
                 self._lines = []
                 self._times = []
+                self._has_overlap = False
                 self._mode = "notfound"
         else:
             self._lines = []
             self._times = []
+            self._has_overlap = False
             self._mode = "notfound"
+        self._last_paint_t = time.monotonic()
+        if self._has_overlap != old_multi:
+            self._relayout()
         self.update()
 
     def apply_state(self, st: dict):
@@ -335,8 +507,10 @@ class LyricsWindow(QWidget):
                 self._status = "none"
                 self._title = ""
                 self._artist = ""
+                self._album = ""
                 self._lines = []
                 self._times = []
+                self._has_overlap = False
                 self._mode = "idle"
                 self._relayout()
                 self.update()
@@ -344,6 +518,7 @@ class LyricsWindow(QWidget):
 
         title = (st.get("title", "") or "").strip()
         artist = (st.get("artist", "") or "").strip()
+        album = (st.get("album", "") or "").strip()
         status = st.get("status", "")
 
         # Apple Music 开着但没在放歌时，SMTC 可能只给出空标题
@@ -353,8 +528,10 @@ class LyricsWindow(QWidget):
                 self._status = "none"
                 self._title = ""
                 self._artist = ""
+                self._album = ""
                 self._lines = []
                 self._times = []
+                self._has_overlap = False
                 self._mode = "idle"
                 self._relayout()
                 self.update()
@@ -363,18 +540,27 @@ class LyricsWindow(QWidget):
         if (title, artist) != (self._title, self._artist) or not self._found:
             self._found = True
             self._title, self._artist = title, artist
+            self._album = album
             self._status = status
             self._duration_ms = float(st.get("duration_ms", 0.0) or 0.0)
             self._anchor_ms = float(st.get("position_ms", 0.0))
             self._anchor_t = float(st.get("ts", time.monotonic()))
             self._lines = []
             self._times = []
+            self._has_overlap = False
             self._mode = "loading"
+            self._last_paint_t = time.monotonic()
+            self._relayout()
             self.update()
-            self.track_changed.emit(title, artist, int(self._duration_ms))
+            self.track_changed.emit(title, artist, int(self._duration_ms), album)
             return
 
-        self._status = status
+        if album and not self._album:
+            self._album = album
+        if status != self._status:
+            self._status = status
+            if status == "playing":
+                self._last_paint_t = time.monotonic()
         dur = float(st.get("duration_ms", 0.0) or 0.0)
         if dur > 0:
             self._duration_ms = dur
@@ -406,6 +592,16 @@ class LyricsWindow(QWidget):
 
     def _tick(self):
         if self._mode == "ready" and self.isVisible() and self._status == "playing":
+            now = time.monotonic()
+            # 绘制看门狗：Windows 改分辨率/缩放后，分层窗口偶尔会停止收到重绘；
+            # 若 2.5 秒没有进入 paintEvent，就重建一次窗口表面并重新排版。
+            if now - self._last_paint_t > 2.5 and now - self._last_recover_t > 3.0:
+                self._last_recover_t = now
+                logging.warning("绘制看门狗：超过 2.5 秒未重绘，重建歌词窗表面")
+                self._relayout()
+                self._clamp_to_screen()
+                self._force_surface_rebuild()
+                self._last_paint_t = now
             self.update()
 
     # ------------------------------------------------------------ 绘制
@@ -477,22 +673,17 @@ class LyricsWindow(QWidget):
         p.setBrush(C_BASE)
         p.drawPath(path)
 
-        # 计算高亮边界：pos 落在哪个字(词)里，就按该字(词)的起止时间做线性插值
+        # 逐字高亮：用每个字的真实开始时间 ws 做「到点整字点亮」，而不是在 ws→we 之间缓慢擦除。
+        # QRC 里长音/转音会给出几秒的 we（例如拖长 3 秒），若按 ws~we 线性推进，字会在整段转音里
+        # 慢慢擦亮、和歌手的真实咬字错位；改为 ws 一到就整字亮起，并保持到下一个字真正开始。
         boundary_w = 0.0
         prefix = ""
         for ws, we, wtxt in words:
-            next_prefix = prefix + wtxt
-            a0 = fm.horizontalAdvance(prefix)
-            a1 = fm.horizontalAdvance(next_prefix)
-            if pos_ms >= we:
-                boundary_w = a1
-                prefix = next_prefix
-                continue
-            if pos_ms > ws and we > ws:
-                boundary_w = a0 + (a1 - a0) * min(1.0, (pos_ms - ws) / float(we - ws))
+            if pos_ms >= ws:
+                prefix += wtxt
+                boundary_w = fm.horizontalAdvance(prefix)
             else:
-                boundary_w = a0
-            break
+                break
 
         if boundary_w > 0.5:
             p.save()
@@ -512,7 +703,31 @@ class LyricsWindow(QWidget):
             return f"{title} · {artist}"
         return title or artist
 
+    def _pick_rows(self, pos_ms: float):
+        """选出当前要显示的行：时间重叠的合唱/背景和声最多同时显示两行，并返回下一行预览。"""
+        lines = self._lines
+        if not lines:
+            return [], None
+        active = [ln for ln in lines if ln["t"] <= pos_ms < ln["e"]]
+        if len(active) > 2:
+            active = sorted(active, key=lambda ln: (ln["t"], 1 if ln["bg"] else 0))[-2:]
+        if active:
+            active.sort(key=lambda ln: (ln["t"], 1 if ln["bg"] else 0))
+        else:
+            idx = bisect.bisect_right(self._times, pos_ms) - 1
+            if idx < 0:
+                idx = 0      # 前奏：把第一行作为当前行（未高亮）+ 第二行作为下一行
+            active = [lines[idx]]
+        active_ids = {id(x) for x in active}
+        nxt = None
+        for ln in lines:
+            if ln["t"] > pos_ms and id(ln) not in active_ids:
+                nxt = ln
+                break
+        return active, nxt
+
     def paintEvent(self, ev):
+        self._last_paint_t = time.monotonic()
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
@@ -550,78 +765,75 @@ class LyricsWindow(QWidget):
 
         lines = self._lines
         pos = self._pos_ms()
-        idx = bisect.bisect_right(self._times, pos) - 1
-        if idx < 0 and lines:
-            idx = 0      # 前奏、第一行还没开始：把第一行作为当前行（未高亮）+ 第二行作为下一行
-        cur = lines[idx] if 0 <= idx < len(lines) else None
-        nxt = lines[idx + 1] if 0 <= idx + 1 < len(lines) else None
+        active, nxt = self._pick_rows(pos)
+        show_trans = bool(self.settings.get("show_translation", True))
 
-        progress = 0.0
-        if cur is not None:
-            start = cur[0]
-            if idx + 1 < len(lines):
-                end = lines[idx + 1][0]
-            else:
-                end = cur[1] if cur[1] > start else max(start + 4000, int(self._duration_ms or 0))
-            if end <= start:
-                end = start + 4000
-            progress = max(0.0, min(1.0, (pos - start) / float(end - start)))
+        trans_px = max(14, int(fs * 0.48))
+        next_px = max(14, int(fs * 0.60))
+        mid_gap = max(4, int(fs * 0.14))
+        gap_trans = int(fs * 0.24)
+        gap_next = int(fs * 0.26)
 
-        cur_words = cur[4] if cur is not None else None
-        if cur is None:
-            cur_full = "♪"
-        elif cur_words:
-            cur_full = "".join(w[2] for w in cur_words) or cur[2]
+        # 行布局：每项 (kind, payload, height)
+        layout = []
+        for ai, ln in enumerate(active):
+            words = ln.get("w")
+            full = ("".join(w[2] for w in words) if words else ln["text"]) or "♪"
+            text, font, fm = self._fit_font(full, fs, QFont.Weight.Bold, max_w)
+            if ai > 0:
+                layout.append(("gap", None, mid_gap))
+            layout.append(("cur", {"ln": ln, "text": text, "full": full, "font": font, "fm": fm}, fm.height()))
+            tr = ln["tr"] if show_trans else ""
+            if tr:
+                trt, trf, trm = self._fit_font(tr, trans_px, QFont.Weight.DemiBold, max_w)
+                layout.append(("gap", None, gap_trans))
+                layout.append(("trans", {"text": trt, "font": trf, "fm": trm}, trm.height()))
+        # 双声部同时在唱时不显示下一行预览，避免三行挤在一起；单行时保持原来的下一行预览
+        if len(active) == 1 and nxt is not None:
+            ntext = ("".join(w[2] for w in nxt["w"]) if nxt.get("w") else nxt["text"]) or ""
+            if ntext:
+                nt, nf, nfm = self._fit_font(ntext, next_px, QFont.Weight.DemiBold, max_w)
+                layout.append(("gap", None, gap_next))
+                layout.append(("next", {"text": nt, "font": nf, "fm": nfm}, nfm.height()))
+
+        body_h = sum(item[2] for item in layout)
+        total = head_block + body_h
+        if self._has_overlap:
+            # 有双声部/背景和声的歌：顶部固定起排，第二行出现或消失时当前行不会上下跳动
+            y = 16.0
         else:
-            cur_full = cur[2]
-        trans_text = (cur[3] if (cur and self.settings.get("show_translation", True)) else "") or ""
-        next_text = nxt[2] if nxt else ""
-
-        cur_text, cur_font, cur_fm = self._fit_font(cur_full, fs, QFont.Weight.Bold, max_w)
-        cur_h = cur_fm.height()
-        use_words = bool(cur is not None and cur_words and cur_text == cur_full)
-
-        trans_font = trans_fm = None
-        if trans_text:
-            trans_text, trans_font, trans_fm = self._fit_font(
-                trans_text, max(14, int(fs * 0.48)), QFont.Weight.DemiBold, max_w)
-        next_font = next_fm = None
-        if next_text:
-            next_text, next_font, next_fm = self._fit_font(
-                next_text, max(14, int(fs * 0.60)), QFont.Weight.DemiBold, max_w)
-
-        trans_h = trans_fm.height() if trans_fm else 0
-        next_h = next_fm.height() if next_fm else 0
-        gap1 = int(fs * 0.24) if trans_text else 0
-        gap2 = int(fs * 0.26) if next_text else 0
-        total = head_block + cur_h + gap1 + trans_h + gap2 + next_h
-        y = max(6.0, (h - total) / 2.0)
+            y = max(6.0, (h - total) / 2.0)
 
         if hdr_text is not None:
             self._draw_text(p, hdr_text, hdr_font, cx, y, C_HEADER,
                             stroke=max(2.2, hdr_px * 0.10), outline_alpha=165)
             y += hdr_fm.height() + hdr_gap
 
-        # 当前行：QRC 逐字源按每个字/词的时间逐字高亮；逐行 LRC 源退回整行线性填充
-        if use_words:
-            self._draw_word_line(p, cur_words, cur_font, cx, y, pos)
-        else:
-            self._draw_text(
-                p, cur_text, cur_font, cx, y,
-                C_HILITE if cur is None else C_BASE,
-                hilite=C_HILITE if cur is not None else None,
-                progress=progress,
-            )
-        y += cur_h + gap1
-
-        if trans_text:
-            self._draw_text(p, trans_text, trans_font, cx, y, C_TRANS,
-                            stroke=max(2.5, fs * 0.085), outline_alpha=170)
-            y += trans_h + gap2
-
-        if next_text:
-            self._draw_text(p, next_text, next_font, cx, y, C_NEXT,
-                            stroke=max(2.5, fs * 0.60 * 0.12), outline_alpha=175)
+        for kind, payload, hh in layout:
+            if kind == "gap":
+                y += hh
+                continue
+            if kind == "cur":
+                ln = payload["ln"]
+                progress = 0.0
+                if ln["e"] > ln["t"]:
+                    progress = max(0.0, min(1.0, (pos - ln["t"]) / float(ln["e"] - ln["t"])))
+                if pos >= ln["e"]:
+                    progress = 1.0
+                words = ln.get("w")
+                # 逐字源（TTML/QRC）：按真实字级时间戳到点整字点亮
+                if words and payload["text"] == payload["full"]:
+                    self._draw_word_line(p, words, payload["font"], cx, y, pos)
+                else:
+                    self._draw_text(p, payload["text"], payload["font"], cx, y, C_BASE,
+                                    hilite=C_HILITE, progress=progress)
+            elif kind == "trans":
+                self._draw_text(p, payload["text"], payload["font"], cx, y, C_TRANS,
+                                stroke=max(2.5, fs * 0.085), outline_alpha=170)
+            else:
+                self._draw_text(p, payload["text"], payload["font"], cx, y, C_NEXT,
+                                stroke=max(2.5, next_px * 0.12), outline_alpha=175)
+            y += hh
 
         self._draw_controls_if_hover(p)
 
