@@ -143,7 +143,14 @@ AppleMusic桌面歌词R1.0.2.exe --snapshot out.png --delay 8   :: 运行 8 秒�
 - 对 Apple Music 进程进行 inline hook 可能不符合 Apple 软件许可条款；使用本项目产生的一切后果由使用者自行承担，请遵守当地法律法规并支持正版。
 - 歌词内容来自第三方接口，版权归原权利人所有。
 
-## 联系方式:QQ3028125708 
+## 使用须知
+
+-运行时需要联网（歌词库为在线搜索）
+-运行时会获取歌单队列，所以任务栏会偶尔弹出Apple Music，若在打开隐藏Apple Music到后台选项后，Apple Music会在歌曲末尾弹出以便获取下一首歌。
+-歌词库由 Apple Music原生 --> AMLL（第三方Apple Music歌词库） -->QQ音乐 -->网易云音乐 逐级提供 若歌曲未搜索到歌词 即为歌词库未匹配 
+-由于部分歌曲有多个版本 例：live版 所以有些歌曲歌词会检索出错 可以联系作者改动。
+
+## 联系方式:QQ3028125708 Bilibili:https://space.bilibili.com/473899969?spm_id_from=333.1007.0.0 
 
 ## License
 
