@@ -177,6 +177,38 @@ def _strip_parens(words: list):
     return words
 
 
+def _collect_head_translations(root):
+    """Apple Music 官方 TTML 把翻译放在 <head> 的 <translations> 里，
+    以 <text for="L1"> 对应 <p itunes:key="L1">；优先取简体中文翻译。"""
+    maps = []
+    for el in root.iter():
+        if _local(el.tag) != "translations":
+            continue
+        for tr_el in list(el):
+            if _local(tr_el.tag) != "translation":
+                continue
+            lang = (_attr(tr_el, "lang") or "").lower()
+            mp = {}
+            for t_el in list(tr_el):
+                if _local(t_el.tag) != "text":
+                    continue
+                key = _attr(t_el, "for")
+                if not key:
+                    continue
+                txt = _plain_text(t_el, skip_roles=()).strip()
+                if txt:
+                    mp[key] = txt
+            if mp:
+                maps.append((lang, mp))
+    if not maps:
+        return {}
+    for want in ("zh-hans", "zh-cn", "zh-hans-cn", "zh"):
+        for lang, mp in maps:
+            if lang == want or lang.startswith(want):
+                return mp
+    return maps[0][1]
+
+
 def parse_ttml(ttml_text: str):
     """解析 TTML，返回按时间排序的歌词行列表。
 
@@ -201,6 +233,7 @@ def parse_ttml(ttml_text: str):
         except Exception:
             return []
 
+    head_trans = _collect_head_translations(root)
     lines = []
     for p in root.iter():
         if _local(p.tag) != "p":
@@ -208,6 +241,7 @@ def parse_ttml(ttml_text: str):
         p_begin = parse_time_ms(_attr(p, "begin"))
         p_end = parse_time_ms(_attr(p, "end"))
         agent = _attr(p, "agent")
+        p_key = _attr(p, "key")
         words = []
         tr = ""
         bg_items = []
@@ -249,6 +283,9 @@ def parse_ttml(ttml_text: str):
                 # 非空 tail 一般是缩进/换行，忽略
             if role == "x-bg":
                 continue
+
+        if not tr and p_key:
+            tr = head_trans.get(p_key, "")
 
         # 行级文字：如果没有任何带时间的 span，用 p 的纯文本当整行（逐行退回）
         if not words:

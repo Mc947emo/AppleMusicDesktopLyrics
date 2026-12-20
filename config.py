@@ -25,9 +25,12 @@ DEFAULTS = {
     "show_translation": True,
     "show_header": True,       # 歌词上方常驻显示「歌名 · 歌手」
     "locked": False,
+    "force_topmost": True,     # 定时强制置顶，防止新窗口盖住歌词
     "visible": True,
     # 按歌记忆的歌词偏移：{cache_key: 毫秒}，正数 = 歌词提前。不同音源的混音/前奏长度不同，每首歌单独记
     "song_offsets": {},
+    # 旧版时钟偏移迁移标记：必须保存在设置里，否则每次启动都会把 song_offsets 清空
+    "clock_v102": False,
 }
 
 

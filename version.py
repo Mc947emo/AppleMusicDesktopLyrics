@@ -1,3 +1,3 @@
-VERSION = "R1.0.1"
+VERSION = "R1.0.2"
 APP_NAME = "Apple Music 桌面歌词"
-PACKAGE_NAME = "AppleMusic桌面歌词R1.0.1"
+PACKAGE_NAME = "AppleMusic桌面歌词R1.0.2"

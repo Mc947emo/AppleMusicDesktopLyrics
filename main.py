@@ -9,12 +9,14 @@ import ctypes
 import logging
 import sys
 import threading
+import time
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QIcon, QLinearGradient,
                            QPainter, QPixmap)
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
+import amqueue
 import amwindow
 import autostart
 import config
@@ -127,6 +129,15 @@ class Controller(QObject):
         self.service = LyricsService()
         self.worker = SmtcWorker()
         self.control = SmtcControl()
+        self._next_song_service = amqueue.NextSongService(self)
+        self._next_song_service.result.connect(self.on_next_song_result)
+        self._next_request_id = 0
+        self._next_requested_key = None
+        self._next_request_key = None
+        self._next_attempts = 0
+        self._next_retry_at = 0.0
+        self._am_hidden = False
+        self._am_hidden_pids: set[int] = set()
         self.window.control_clicked.connect(self.on_control_clicked)
 
         self.window.track_changed.connect(self.on_track_changed)
@@ -143,6 +154,7 @@ class Controller(QObject):
         self.menu.aboutToShow.connect(self.sync_menu)
         self._build_menu()
         self.tray.setContextMenu(self.menu)
+        self.tray.activated.connect(self.on_tray_activated)
         self.tray.show()
 
         self.window.place_initial()
@@ -154,6 +166,19 @@ class Controller(QObject):
         self.worker.start()
         self.control.start()
         self.clock.start()
+
+        # 隐藏 Apple Music 到后台后：有人重新打开窗口时自动取消隐藏状态（不置前、不抢焦点）
+        self._am_state_timer = QTimer(self)
+        self._am_state_timer.setInterval(150)
+        self._am_state_timer.timeout.connect(self.poll_am_window_state)
+        self._am_state_timer.start()
+
+        # 临近结尾时预取下一首歌名/歌手（读取队列在后台线程做，避免卡歌词）
+        self._next_prefetch_timer = QTimer(self)
+        self._next_prefetch_timer.setInterval(400)
+        self._next_prefetch_timer.timeout.connect(self.poll_next_song_prefetch)
+        self._next_prefetch_timer.start()
+
         logging.info("==== 启动 %s v%s ====", version.APP_NAME, version.VERSION)
 
         if snapshot_path:
@@ -180,6 +205,10 @@ class Controller(QObject):
         self.act_lock.setCheckable(True)
         self.act_lock.triggered.connect(lambda checked: self.set_lock(checked, notify=True))
 
+        self.act_topmost = m.addAction("强制歌词置顶")
+        self.act_topmost.setCheckable(True)
+        self.act_topmost.triggered.connect(self.toggle_topmost)
+
         self.act_trans = m.addAction("显示翻译")
         self.act_trans.setCheckable(True)
         self.act_trans.triggered.connect(self.toggle_translation)
@@ -189,17 +218,18 @@ class Controller(QObject):
         self.act_header.triggered.connect(self.toggle_header)
 
         m.addSeparator()
-        self.act_font_up = m.addAction("字号 +")
+        self.menu_lyrics_settings = QMenu("歌词设置", m)
+        self.act_font_up = self.menu_lyrics_settings.addAction("字号 +")
         self.act_font_up.triggered.connect(lambda: self.change_font(2))
-        self.act_font_dn = m.addAction("字号 −")
+        self.act_font_dn = self.menu_lyrics_settings.addAction("字号 −")
         self.act_font_dn.triggered.connect(lambda: self.change_font(-2))
-
-        self.act_early = m.addAction("歌词提前 0.1 秒")
+        self.act_early = self.menu_lyrics_settings.addAction("歌词提前 0.1 秒")
         self.act_early.triggered.connect(lambda: self.change_offset(100))
-        self.act_late = m.addAction("歌词延后 0.1 秒")
+        self.act_late = self.menu_lyrics_settings.addAction("歌词延后 0.1 秒")
         self.act_late.triggered.connect(lambda: self.change_offset(-100))
-        self.act_offset_reset = m.addAction("当前歌偏移归零")
+        self.act_offset_reset = self.menu_lyrics_settings.addAction("当前歌偏移归零")
         self.act_offset_reset.triggered.connect(lambda: self.change_offset(None))
+        m.addMenu(self.menu_lyrics_settings)
 
         m.addSeparator()
         self.act_clock = m.addAction("内部时钟：未连接")
@@ -224,6 +254,7 @@ class Controller(QObject):
         fs = int(self.settings.get("font_size", 36))
         self.act_show.setChecked(bool(self.settings.get("visible", True)))
         self.act_lock.setChecked(bool(self.settings.get("locked", False)))
+        self.act_topmost.setChecked(bool(self.settings.get("force_topmost", True)))
         self.act_trans.setChecked(bool(self.settings.get("show_translation", True)))
         self.act_header.setChecked(bool(self.settings.get("show_header", True)))
         self.act_autostart.setChecked(autostart.is_enabled())
@@ -282,7 +313,108 @@ class Controller(QObject):
     def on_track_changed(self, title: str, artist: str, duration_ms: int, album: str = ""):
         logging.info("切歌: %s - %s (%.0f ms)", title, artist, duration_ms)
         self.window.set_offset_ms(self._song_offset(lyrics.cache_key(title, artist)))
+        # 上一首的下一首信息作废，等临近结尾时重新预取
+        self._next_request_id += 1
+        self._next_requested_key = None
+        self._next_request_key = None
+        self._next_attempts = 0
+        self._next_retry_at = 0.0
+        self.window.clear_next_song()
         self.service.request(title, artist, duration_ms, album=album)
+
+    def _current_song_key(self) -> str:
+        title, artist = self.window.current_key()
+        return lyrics.cache_key(title, artist) if title else ""
+
+    def poll_next_song_prefetch(self):
+        """临近最后一句歌词结束时，后台预取下一首歌名/歌手。"""
+        title, artist = self.window.current_key()
+        if not title:
+            return
+        key = lyrics.cache_key(title, artist)
+        if self._next_requested_key == key or self._next_request_key not in (None, key):
+            return
+        if not self.window.should_prefetch_next():
+            return
+        if time.monotonic() < getattr(self, "_next_retry_at", 0.0):
+            return
+        self._next_attempts = getattr(self, "_next_attempts", 0) + 1
+        self._next_request_id += 1
+        req_id = self._next_request_id
+        self._next_requested_key = key
+        self._next_request_key = key
+        self._next_song_service.request(req_id)
+        logging.info("预取下一首: %s - %s (#%d)", title, artist, self._next_attempts)
+
+    def on_next_song_result(self, req_id: int, res):
+        if req_id != self._next_request_id:
+            return   # 切歌/新请求导致结果过期
+        if not isinstance(res, dict):
+            return
+        if not res.get("ok"):
+            logging.warning("读取下一首歌名失败: %r", res.get("error"))
+            # 最多重试一次，失败时保留「下一首歌」占位，不影响主流程
+            if getattr(self, "_next_attempts", 0) < 2:
+                self._next_requested_key = None
+                self._next_retry_at = time.monotonic() + 2.0
+            return
+        if self._next_request_key != self._current_song_key():
+            return
+        if res.get("has_next") and res.get("title"):
+            title = str(res.get("title", "") or "").strip()
+            artist = str(res.get("artist", "") or "").strip()
+            self.window.set_next_song(title, artist)
+            logging.info("下一首: %s - %s（%s ms）", title, artist, res.get("elapsed_ms", "?"))
+        else:
+            self.window.set_no_next_song()
+            logging.info("当前已经是队列最后一首（%s ms）", res.get("elapsed_ms", "?"))
+
+    def _mark_am_shown(self):
+        """自动取消隐藏状态，并把菜单动作文案恢复为「隐藏...」。"""
+        self._am_hidden = False
+        self._am_hidden_pids = set()
+        try:
+            self.act_am.setText("隐藏 Apple Music 到后台（继续播放）")
+        except Exception:
+            pass
+
+    def poll_am_window_state(self):
+        """隐藏 Apple Music 到后台后，检测用户重新打开并自动取消隐藏状态。
+
+        注意：Apple Music 被 SW_HIDE 后，用户点击任务栏固定图标 / 开始菜单 /
+        快捷方式再次打开时，它不会自己把隐藏的旧窗口显示出来；单实例机制只会
+        短暂启动第二个 AppleMusic.exe（约 0.4 秒）做激活转发后退出。
+        因此这里同时监测「窗口重新可见」和「出现新的 AppleMusic 进程」，
+        后者由我们主动把旧窗口恢复并提到前台。
+        """
+        if not self._am_hidden:
+            return
+        try:
+            # 先做开销极低的进程 PID 快照，尽早捕获任务栏/开始菜单/快捷方式启动的临时 AppleMusic.exe
+            now_pids = amwindow.list_process_ids()
+            baseline = getattr(self, "_am_hidden_pids", None)
+            hits = []
+            if baseline and now_pids:
+                new_pids = now_pids - baseline
+                self._am_hidden_pids = now_pids
+                hits = [int(p) for p in new_pids if amwindow.is_applemusic_process(p)]
+
+            hwnd = amwindow.find_main_window()
+            if not hwnd:
+                self._mark_am_shown()
+                return
+            if hits:
+                ok = amwindow.show_main_window(hwnd)
+                logging.info("检测到重新启动 Apple Music（临时进程 %s），自动恢复窗口 0x%X -> %s",
+                             sorted(hits), hwnd, ok)
+                self._mark_am_shown()
+                return
+            # 兜底：窗口被其他方式重新显示（读取下一首时的临时最小化显示不算）
+            if amwindow.is_window_visible(hwnd) and not amwindow.is_temp_revealed(hwnd):
+                logging.info("检测到 Apple Music 窗口重新可见，自动取消隐藏状态")
+                self._mark_am_shown()
+        except Exception:
+            pass
 
     def on_lyrics_loaded(self, key: str, data):
         title, artist = self.window.current_key()
@@ -326,6 +458,11 @@ class Controller(QObject):
                 "已锁定：鼠标会穿透歌词。要修改或解锁，请右键系统托盘里的红色“词”图标。",
                 QSystemTrayIcon.MessageIcon.Information, 3500)
 
+    def toggle_topmost(self, checked):
+        self.settings["force_topmost"] = bool(checked)
+        self.window.set_force_topmost(bool(checked))
+        self.persist()
+
     def toggle_translation(self, checked):
         self.settings["show_translation"] = bool(checked)
         self.persist()
@@ -355,15 +492,37 @@ class Controller(QObject):
             return
         if amwindow.is_window_visible(hwnd):
             ok = amwindow.hide_main_window(hwnd)
+            self._am_hidden = bool(ok)
+            self._am_hidden_pids = amwindow.list_process_ids() if ok else set()
             logging.info("隐藏 Apple Music 窗口 0x%X -> %s", hwnd, ok)
             if ok:
                 self.tray.showMessage(
                     version.APP_NAME,
-                    "Apple Music 已隐藏到后台继续播放。\n要恢复窗口：右键托盘「词」图标 →「显示 Apple Music 窗口」。",
+                    "Apple Music 已隐藏到后台继续播放。\n要恢复窗口：左键单击托盘「词」图标（或右键菜单「显示 Apple Music 窗口」）。",
                     QSystemTrayIcon.MessageIcon.Information, 4500)
         else:
             ok = amwindow.show_main_window(hwnd)
+            self._am_hidden = False
+            self._am_hidden_pids = set()
             logging.info("显示 Apple Music 窗口 0x%X -> %s", hwnd, ok)
+
+    def on_tray_activated(self, reason):
+        """左键单击托盘「词」图标：若 Apple Music 被隐藏到后台，自动恢复并置前。"""
+        if reason not in (QSystemTrayIcon.ActivationReason.Trigger,
+                          QSystemTrayIcon.ActivationReason.DoubleClick):
+            return
+        try:
+            hwnd = amwindow.find_main_window()
+            if not hwnd:
+                return
+            if amwindow.is_window_visible(hwnd) and not amwindow.is_minimized(hwnd):
+                return
+            ok = amwindow.show_main_window(hwnd)
+            self._am_hidden = False
+            self._am_hidden_pids = set()
+            logging.info("托盘左键恢复 Apple Music 窗口 0x%X -> %s", hwnd, ok)
+        except Exception as e:
+            logging.warning("托盘左键恢复 Apple Music 失败: %r", e)
 
     def change_font(self, delta: int):
         fs = int(self.settings.get("font_size", 36)) + int(delta)
@@ -413,6 +572,15 @@ class Controller(QObject):
     def quit(self):
         logging.info("退出")
         self.persist()
+        try:
+            self._am_state_timer.stop()
+            self._next_prefetch_timer.stop()
+        except Exception:
+            pass
+        try:
+            self._next_song_service.stop()
+        except Exception:
+            pass
         try:
             self.worker.stop()
             self.worker.wait(1500)
@@ -501,6 +669,13 @@ def run_diag(out_path: str) -> None:
         lines.append(f"amwindow: hwnd={hwnd} visible={amwindow.is_window_visible(hwnd)}")
     except Exception as e:
         lines.append(f"amwindow ERROR: {e!r}")
+
+    try:
+        import amqueue
+        ok, msg = amqueue.self_check()
+        lines.append(f"amqueue UIA self-check: {ok} {msg}")
+    except Exception as e:
+        lines.append(f"amqueue ERROR: {e!r}")
 
     try:
         import autostart

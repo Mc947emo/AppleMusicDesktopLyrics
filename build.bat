@@ -19,6 +19,7 @@ python -m PyInstaller --noconfirm --clean --windowed --onefile ^
   --collect-all winrt ^
   --collect-all zhconv ^
   --collect-all capstone ^
+  --collect-all comtypes ^
   --hidden-import winrt.windows.media.control ^
   --hidden-import winrt.windows.media ^
   --hidden-import winrt.windows.foundation ^

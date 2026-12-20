@@ -8,6 +8,8 @@ Apple Music 的顶层主窗口：class = WinUIDesktopWin32WindowClass，title = 
 """
 import ctypes
 import logging
+import threading
+import time
 from ctypes import wintypes
 
 from amclock import find_process_pid
@@ -17,10 +19,97 @@ _EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 SW_HIDE = 0
 SW_SHOW = 5
+SW_SHOWMINNOACTIVE = 7
 SW_RESTORE = 9
+
+# 读取队列时临时「最小化可见」的窗口集合：避免被自动取消隐藏逻辑误判为用户重新打开了 Apple Music
+_temp_lock = threading.Lock()
+_temp_revealed: set[int] = set()
+
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_SHOWWINDOW = 0x0040
 
 MAIN_CLASS = "WinUIDesktopWin32WindowClass"
 MAIN_TITLE = "Apple Music"
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+kernel32.K32EnumProcesses.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD,
+                                      ctypes.POINTER(wintypes.DWORD)]
+kernel32.K32EnumProcesses.restype = wintypes.BOOL
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                                 wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def list_process_ids() -> set[int]:
+    """快速返回当前所有进程 PID（EnumProcesses，单次约 0.1ms）。
+
+    用于隐藏状态下监测「用户重新打开 Apple Music」：Apple Music 单实例机制在
+    用户点击任务栏固定图标 / 开始菜单 / 快捷方式时会短暂启动第二个
+    AppleMusic.exe（约 0.4 秒）做激活转发，但不会把已 SW_HIDE 的旧窗口显示出来。
+    """
+    try:
+        buf = (wintypes.DWORD * 4096)()
+        need = wintypes.DWORD(0)
+        if not kernel32.K32EnumProcesses(buf, ctypes.sizeof(buf), ctypes.byref(need)):
+            return set()
+        n = min(need.value // ctypes.sizeof(wintypes.DWORD), len(buf))
+        return {int(buf[i]) for i in range(n) if buf[i]}
+    except Exception:
+        return set()
+
+
+def process_image_name(pid: int) -> str:
+    """返回进程完整 exe 路径；打不开/已退出返回空串。"""
+    h = None
+    try:
+        h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return ""
+        b = ctypes.create_unicode_buffer(1024)
+        sz = wintypes.DWORD(len(b))
+        if kernel32.QueryFullProcessImageNameW(h, 0, b, ctypes.byref(sz)):
+            return b.value
+    except Exception:
+        pass
+    finally:
+        try:
+            if h:
+                kernel32.CloseHandle(h)
+        except Exception:
+            pass
+    return ""
+
+
+def is_applemusic_process(pid: int) -> bool:
+    name = process_image_name(pid).replace("/", "\\").rsplit("\\", 1)[-1].lower()
+    return name == "applemusic.exe"
+
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.BringWindowToTop.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, wintypes.UINT]
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.AttachThreadInput.restype = wintypes.BOOL
 
 
 def find_main_window(pid: int | None = None):
@@ -77,6 +166,85 @@ def hide_main_window(hwnd=None) -> bool:
     return not is_window_visible(hwnd)
 
 
+def begin_temp_reveal(hwnd=None):
+    """隐藏状态下读取 UIA 前，临时把窗口以「最小化、不激活」显示出来。
+
+    SW_HIDE 后 WinUI 的 UIA 树会整体消失；最小化状态 UIA 可用，窗口本身不会弹到前台。
+    """
+    hwnd = hwnd or find_main_window()
+    if not hwnd:
+        return None
+    with _temp_lock:
+        _temp_revealed.add(int(hwnd))
+    try:
+        user32.ShowWindow(hwnd, SW_SHOWMINNOACTIVE)
+        for _ in range(20):
+            if is_window_visible(hwnd):
+                break
+            time.sleep(0.015)
+    except Exception:
+        with _temp_lock:
+            _temp_revealed.discard(int(hwnd))
+        raise
+    return hwnd
+
+
+def end_temp_reveal(hwnd=None, hide: bool = True) -> None:
+    """结束临时最小化读取：按原状态重新隐藏，并清除临时显示标记。"""
+    hwnd = hwnd or find_main_window()
+    try:
+        if hwnd and hide:
+            user32.ShowWindow(hwnd, SW_HIDE)
+            if is_window_visible(hwnd):
+                time.sleep(0.02)
+                user32.ShowWindow(hwnd, SW_HIDE)
+    finally:
+        if hwnd:
+            with _temp_lock:
+                _temp_revealed.discard(int(hwnd))
+
+
+def is_temp_revealed(hwnd=None) -> bool:
+    if not hwnd:
+        return bool(_temp_revealed)
+    with _temp_lock:
+        return int(hwnd) in _temp_revealed
+
+
+def _bring_to_front(hwnd) -> bool:
+    """把窗口提到最前并抢到前台；只做一次性置顶，不长期占用 topmost。"""
+    try:
+        user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+        user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        if user32.GetForegroundWindow() == hwnd:
+            return True
+        # 某些情况下系统会拦 SetForegroundWindow：临时附加前台线程输入队列再抢一次
+        fg = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        att1 = bool(fg_tid and fg_tid != cur_tid and
+                    user32.AttachThreadInput(cur_tid, fg_tid, True))
+        att2 = bool(tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid and
+                    user32.AttachThreadInput(cur_tid, tgt_tid, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if att2:
+                user32.AttachThreadInput(cur_tid, tgt_tid, False)
+            if att1:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        return user32.GetForegroundWindow() == hwnd
+    except Exception as e:
+        logging.warning("前置 Apple Music 窗口失败: %r", e)
+        return False
+
+
 def show_main_window(hwnd=None) -> bool:
     hwnd = hwnd or find_main_window()
     if not hwnd:
@@ -85,8 +253,5 @@ def show_main_window(hwnd=None) -> bool:
         user32.ShowWindow(hwnd, SW_RESTORE)
     else:
         user32.ShowWindow(hwnd, SW_SHOW)
-    try:
-        user32.SetForegroundWindow(hwnd)
-    except Exception:
-        pass
+    _bring_to_front(hwnd)
     return is_window_visible(hwnd)

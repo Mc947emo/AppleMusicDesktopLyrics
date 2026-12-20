@@ -2,10 +2,12 @@
 """歌词抓取 / LRC / QRC 解析 / 本地缓存。
 
 数据源（按优先级）：
-  1. QQ 音乐 QRC（逐字时间轴，直接解密 musicu 接口返回的加密串）—— 主力，卡拉OK逐字高亮
-  2. QQ 音乐普通 LRC（QRC 拿不到时的兜底）
-  3. LRCLIB（开放接口，无需鉴权）
-  4. 网易云音乐（公开检索接口）
+  1. Apple Music 官方 TTML（只读 AppleMusic.exe 进程内存里当前加载的歌词）
+  2. AMLL TTML 词库（第三方 Apple Music TTML 镜像，覆盖不全）
+  3. QQ 音乐 QRC（逐字时间轴，直接解密 musicu 接口返回的加密串）
+  4. QQ 音乐普通 LRC（QRC 拿不到时的兜底）
+  5. LRCLIB（开放接口，无需鉴权）
+  6. 网易云音乐（公开检索接口）
 歌词统一转换成简体中文后展示。
 """
 import base64
@@ -13,18 +15,22 @@ import bisect
 import hashlib
 import html
 import json
+import logging
 import re
 import ssl
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
+import amlyrics
 import config
 import qrc_codec
 import ttml_codec
 
-# 缓存结构版本：3 = 新增 Apple Music TTML（支持合唱双声部重叠）与 QRC 声部字段
-CACHE_VERSION = 3
+# 缓存结构版本：5 = 新增 Apple Music 官方 TTML（进程内存读取）为最高优先级源
+CACHE_VERSION = 5
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -441,13 +447,8 @@ def _fetch_amll_ttml(aid: str):
     return None
 
 
-def _search_amll(title: str, artist: str, duration_s: float | None, album: str = ""):
-    aid = _itunes_find_id(title, artist, album, duration_s)
-    if not aid:
-        return None
-    ttml = _fetch_amll_ttml(aid)
-    if not ttml:
-        return None
+def _ttml_lines_from_text(ttml: str):
+    """把 TTML 文本转成统一歌词行结构（简体、清理空白/制作信息、保留逐字与声部）。"""
     try:
         raw_lines = ttml_codec.parse_ttml(ttml)
     except Exception:
@@ -458,6 +459,8 @@ def _search_amll(title: str, artist: str, duration_s: float | None, album: str =
         if not text or _is_qq_credit(text):
             continue
         tr = _to_simplified(str(ln.get("tr") or "")).strip()
+        if tr and _norm_s(tr) == _norm_s(text):
+            tr = ""      # 繁体原文的简体翻译和原文相同，不重复显示
         words = ln.get("w")
         if isinstance(words, list) and words:
             clean = []
@@ -479,9 +482,233 @@ def _search_amll(title: str, artist: str, duration_s: float | None, album: str =
             "agent": str(ln.get("agent") or ""),
             "bg": bool(ln.get("bg")),
         })
+    return lines or None
+
+
+def _search_amll(title: str, artist: str, duration_s: float | None, album: str = ""):
+    aid = _itunes_find_id(title, artist, album, duration_s)
+    if not aid:
+        return None
+    ttml = _fetch_amll_ttml(aid)
+    if not ttml:
+        return None
+    lines = _ttml_lines_from_text(ttml)
     if not lines:
         return None
     return {"source": "Apple Music TTML", "kind": "word", "lines": lines}
+
+
+# ---------------------------------------------------------------- Apple Music 官方 TTML（进程内存）
+
+# AppleMusic.exe 自己会把当前加载的官方 syllable-lyrics TTML 放在私有堆内存里。
+# 这里只读扫描内存里的 <tt>...</tt>，配合时长 + 歌词文本相似度确认是当前歌；
+# 比 AMLL 镜像覆盖更全（例如周杰伦《说好不哭》AMLL 没收录，Apple Music 自己却有）。
+_APPLE_MEM_LOCK = threading.Lock()
+_APPLE_MEM_PREV = {"key": None, "hashes": set()}
+_APPLE_MEM_TIMEOUT_TRIES = 4
+_APPLE_MEM_RETRY_SLEEP = 0.25
+_APPLE_TTML_DUR_TOL = 2.5      # SMTC 时长常按秒取整，预留 2.5 秒误差
+
+
+def _norm_lyric_blob(text: str) -> str:
+    """整首歌词比较用：转简体、去括号/标点/空白，拼成一个长串。"""
+    return _norm_s(text or "")
+
+
+def _lines_text_blob(lines) -> str:
+    parts = []
+    for x in lines or []:
+        if isinstance(x, dict):
+            parts.append(str(x.get("text") or ""))
+        elif isinstance(x, (list, tuple)) and len(x) >= 2:
+            parts.append(str(x[1]))
+    return _norm_lyric_blob("".join(parts))
+
+
+def _bigram_dice(a: str, b: str) -> float:
+    if len(a) < 2 or len(b) < 2:
+        return 0.0
+    if len(a) == 2:
+        sa = {a}
+    else:
+        sa = {a[i:i + 2] for i in range(len(a) - 1)}
+    if len(b) == 2:
+        sb = {b}
+    else:
+        sb = {b[i:i + 2] for i in range(len(b) - 1)}
+    total = len(sa) + len(sb)
+    if not total:
+        return 0.0
+    return 2.0 * len(sa & sb) / total
+
+
+def _load_any_cache_lines(title: str, artist: str):
+    """读任意旧版本的歌词缓存文本（只用于给内存 TTML 做相似度参照）。"""
+    try:
+        p = cache_path(title, artist)
+        if p.exists():
+            d = json.loads(p.read_text("utf-8"))
+            lines = d.get("lines") if isinstance(d, dict) else None
+            if isinstance(lines, list) and lines:
+                return lines
+    except Exception:
+        pass
+    return None
+
+
+def _duration_matches(cands: list[dict], duration_s: float | None):
+    out = []
+    for c in cands:
+        dur_ms = int(c.get("duration_ms") or 0)
+        if duration_s and dur_ms:
+            diff = abs(dur_ms / 1000.0 - float(duration_s))
+            if diff > _APPLE_TTML_DUR_TOL:
+                continue
+        else:
+            diff = 999.0 if not dur_ms else 0.0
+        out.append((diff, c))
+    out.sort(key=lambda x: x[0])
+    return [c for _, c in out]
+
+
+def _search_apple_mem(title: str, artist: str, duration_s: float | None, album: str = ""):
+    """最高优先级：只读提取 AppleMusic.exe 内存里的官方 TTML。"""
+    with _APPLE_MEM_LOCK:
+        return _search_apple_mem_locked(title, artist, duration_s, album)
+
+
+def _search_apple_mem_locked(title: str, artist: str, duration_s: float | None, album: str = ""):
+    key = cache_key(title, artist)
+    prev_key = _APPLE_MEM_PREV.get("key")
+    prev_hashes = set(_APPLE_MEM_PREV.get("hashes") or set())
+    changed_song = bool(prev_key) and prev_key != key
+    tries = (_APPLE_MEM_TIMEOUT_TRIES if changed_song else 2)
+
+    ref_blob_cache = {"v": None}
+
+    def ref_blob():
+        if ref_blob_cache["v"] is not None:
+            return ref_blob_cache["v"]
+        blob = ""
+        lines = _load_any_cache_lines(title, artist)
+        if lines:
+            blob = _lines_text_blob(lines)
+        else:
+            # 没有旧缓存：抓一次 QQ 当参照，仅用来核对“这份 TTML 是不是当前歌”
+            try:
+                q = _search_qq(title, artist, duration_s, album)
+            except Exception:
+                q = None
+            if q:
+                if q.get("kind") == "word":
+                    blob = _lines_text_blob(q.get("lines"))
+                else:
+                    try:
+                        parsed = parse_lrc(q.get("lyric") or "")
+                        blob = _lines_text_blob([{"text": s} for _, s in parsed])
+                    except Exception:
+                        blob = ""
+        ref_blob_cache["v"] = blob
+        return blob
+
+    def pick_candidate(pool: list[dict], allow_single_unverified: bool):
+        matches = _duration_matches(pool, duration_s)
+        if not matches:
+            return None
+        if len(matches) == 1:
+            c = matches[0]
+            if allow_single_unverified:
+                return _parse_apple_candidate(c)
+            rb = ref_blob()
+            if not rb:
+                return None
+            lines = _ttml_lines_from_text(c["raw"])
+            if not lines:
+                return None
+            sim = _bigram_dice(_lines_text_blob(lines), rb)
+            if sim >= 0.35:
+                logging.info("AppleMusic 内存 TTML 文本校验 %.2f 通过", sim)
+                return _make_apple_result(lines, c)
+            logging.info("AppleMusic 内存 TTML 文本校验 %.2f 不通过", sim)
+            return None
+
+        # 多份候选时长都接近：用歌词文本相似度挑（绝不乱选）
+        rb = ref_blob()
+        if not rb:
+            logging.info("AppleMusic 内存 TTML 有 %d 份时长接近但无参照文本，跳过", len(matches))
+            return None
+        scored = []
+        for c in matches[:8]:
+            lines = _ttml_lines_from_text(c["raw"])
+            if not lines:
+                continue
+            sim = _bigram_dice(_lines_text_blob(lines), rb)
+            scored.append((sim, c, lines))
+        if not scored:
+            return None
+        scored.sort(key=lambda x: -x[0])
+        best_sim, best_c, best_lines = scored[0]
+        second = scored[1][0] if len(scored) > 1 else 0.0
+        if best_sim >= 0.35 and (len(scored) == 1 or best_sim - second >= 0.08):
+            logging.info("AppleMusic 内存 TTML 多候选 %d 份，文本相似度 %.2f/%.2f 命中",
+                         len(matches), best_sim, second)
+            return _make_apple_result(best_lines, best_c)
+        logging.info("AppleMusic 内存 TTML 多候选 %d 份，最高相似度 %.2f 不够明确，跳过",
+                     len(matches), best_sim)
+        return None
+
+    last_hashes = set()
+    try:
+        for attempt in range(tries):
+            scan = amlyrics.scan_ttml()
+            if scan is None:
+                return None
+            hashes = {c.get("sha1") for c in scan}
+            last_hashes = hashes
+
+            if changed_song:
+                fresh = [c for c in scan if c.get("sha1") not in prev_hashes]
+                if fresh:
+                    # 优先用新出现的 TTML；若只有一份且时长唯一，直接确认
+                    pool_matches = _duration_matches(fresh, duration_s)
+                    allow_unverified = (len(pool_matches) == 1)
+                    res = pick_candidate(fresh, allow_single_unverified=allow_unverified)
+                    if res:
+                        return res
+                    # 新候选校验失败（可能只是预加载的别首歌）→ 不继续死等，看全量
+                if not fresh and attempt < tries - 1:
+                    time.sleep(_APPLE_MEM_RETRY_SLEEP)
+                    continue
+
+            # 没有“新出现”的 TTML（可能是预加载/回放/首次启动），对全量候选做校验
+            res = pick_candidate(scan, allow_single_unverified=not changed_song)
+            if res:
+                return res
+            if attempt < tries - 1 and not scan:
+                time.sleep(_APPLE_MEM_RETRY_SLEEP)
+                continue
+            if attempt < tries - 1 and changed_song:
+                # 当前歌的 TTML 可能还在从 Apple 服务器加载；继续等下一轮
+                time.sleep(_APPLE_MEM_RETRY_SLEEP)
+                continue
+            return None
+        return None
+    finally:
+        _APPLE_MEM_PREV["key"] = key
+        _APPLE_MEM_PREV["hashes"] = last_hashes
+
+
+def _parse_apple_candidate(c: dict):
+    lines = _ttml_lines_from_text(c.get("raw") or "")
+    if not lines:
+        return None
+    return _make_apple_result(lines, c)
+
+
+def _make_apple_result(lines: list, c: dict):
+    logging.info("AppleMusic 内存 TTML 命中：时长 %.1fs，%d 行",
+                 int(c.get("duration_ms") or 0) / 1000.0, len(lines))
+    return {"source": "Apple Music 官方TTML", "kind": "word", "lines": lines}
 
 
 # ---------------------------------------------------------------- QQ 音乐 QRC（逐字）
@@ -513,6 +740,9 @@ def _is_qq_credit(text: str) -> bool:
 # QQ QRC 的合唱标注：单独成行的「男：」「女：」「合：」，以及行首的「男：歌词」
 _QQ_ROLE_ONLY_RE = re.compile(r"^(男声|女声|男歌手|女歌手|男生|女生|男|女|合|合唱)\s*[:：]?$")
 _QQ_ROLE_PREFIX_RE = re.compile(r"^(男声|女声|男歌手|女歌手|男生|女生|男|女|合|合唱)\s*[:：]\s*(.+)$")
+# 不少 QRC 还会把歌手名单独做一行（「周杰伦：」「阿信：」），或写在歌词前（「周杰伦：歌词」）
+_QQ_NAME_LABEL_ONLY_RE = re.compile(r"^[^\s:：，。！？、,.!?;；]{1,16}\s*[:：]$")
+_QQ_NAME_LABEL_PREFIX_RE = re.compile(r"^([^\s:：，。！？、,.!?;；]{1,16})\s*[:：]\s*(.+)$")
 
 
 def _role_code(label: str) -> str:
@@ -573,12 +803,19 @@ def _qq_song_detail(mid: str):
     return None
 
 
+_QQ_VARIANT_RE = re.compile(
+    r"(live|现场|現場|演唱会|演唱會|音乐会|音樂會|翻唱|cover|伴奏|纯音乐|純音樂|"
+    r"instrumental|karaoke|remix|dj版|钢琴版|吉他版|加速版|降速版|片段|剪辑)", re.I)
+
+
 def _qq_pick_song(title: str, artist: str, duration_s: float | None):
     """smartbox 搜歌 + 单曲详情校验时长，返回最匹配的 songmid；没把握返回 None。"""
     tnorm = _norm_s(title)
     tokens = _artist_tokens(artist)
     # Apple Music 歌名常带 "(feat. 梁心颐)" 之类后缀，直接搜 smartbox 会返回空；
-    # 所以先用去括号的搜索歌名 + 第一歌手搜，找不到再退到完整歌手、纯歌名。
+    # 所以先用去括号的搜索歌名 + 第一歌手搜，再退到完整歌手、纯歌名。
+    # 注意：所有搜索词都要跑一遍——只搜「歌名 主歌手」会漏掉带合作歌手后缀的录音室版，
+    # 例如《说好不哭》会只返回一个时长 208s 的现场版条目，而不是 222s 的 (with 五月天阿信) 版。
     st = _search_title(title)
     primary = _primary_artist(artist)
     full = clean_artist(artist)
@@ -587,6 +824,7 @@ def _qq_pick_song(title: str, artist: str, duration_s: float | None):
         if q and q not in queries:
             queries.append(q)
 
+    want_variant = bool(_QQ_VARIANT_RE.search(title or ""))
     scored = []
     seen = set()
     for q in queries:
@@ -594,14 +832,14 @@ def _qq_pick_song(title: str, artist: str, duration_s: float | None):
             items = _qq_smartbox(q)
         except Exception:
             items = []
-        added = 0
         for it in items[:12]:
             if not isinstance(it, dict):
                 continue
             mid = str(it.get("mid") or "")
             if not mid or mid in seen:
                 continue
-            cname = _norm_s(str(it.get("name") or ""))
+            raw_name = str(it.get("name") or "")
+            cname = _norm_s(raw_name)
             if not cname:
                 continue
             if cname == tnorm:
@@ -615,18 +853,17 @@ def _qq_pick_song(title: str, artist: str, duration_s: float | None):
                 if not _artist_match(tokens, singer):
                     continue
                 score += 5.0
+            if not want_variant and _QQ_VARIANT_RE.search(raw_name):
+                score -= 5.0
             seen.add(mid)
-            scored.append((score, mid, singer))
-            added += 1
-        if added:
-            break
+            scored.append((score, mid, singer, raw_name))
     scored.sort(key=lambda x: -x[0])
-    cands = scored[:3]
+    cands = scored[:6]
     if not cands:
         return None
 
     best = None
-    for base_score, mid, singer in cands:
+    for base_score, mid, singer, raw_name in cands:
         score = base_score
         try:
             det = _qq_song_detail(mid)
@@ -639,13 +876,20 @@ def _qq_pick_song(title: str, artist: str, duration_s: float | None):
             if duration_s and dur:
                 diff = abs(dur - duration_s)
                 if diff <= 3:
-                    score += 4.0
-                elif diff <= 8:
-                    score += 2.0
-                elif diff > 20:
-                    score -= 3.0
-            if _norm_s(det["name"]) == tnorm:
+                    score += 6.0
+                elif diff <= 6:
+                    score += 3.0
+                elif diff <= 10:
+                    score += 1.0
+                elif diff <= 20:
+                    score -= 2.0
+                else:
+                    score -= 6.0
+            det_name = det["name"]
+            if _norm_s(det_name) == tnorm:
                 score += 1.0
+            if not want_variant and _QQ_VARIANT_RE.search(det_name):
+                score -= 5.0
         if best is None or score > best[0]:
             best = (score, mid)
     if best is None or best[0] < 3.0:
@@ -730,6 +974,9 @@ def _qq_word_lines(data: dict, title: str = ""):
         if rm and not is_bg:
             pending_role = _role_code(rm.group(1))
             continue
+        # 「周杰伦：」「阿信：」这类歌手名标注行不是歌词，跳过（否则前奏/间奏会被它占住）
+        if _QQ_NAME_LABEL_ONLY_RE.match(stripped_text):
+            continue
         role = pending_role
         pending_role = ""
         pm = _QQ_ROLE_PREFIX_RE.match(text.lstrip())
@@ -741,6 +988,17 @@ def _qq_word_lines(data: dict, title: str = ""):
             if not clean_words:
                 continue
             text = "".join(w[2] for w in clean_words)
+        else:
+            nm = _QQ_NAME_LABEL_PREFIX_RE.match(text.lstrip())
+            if nm and not is_bg:
+                lead_ws = len(text) - len(text.lstrip())
+                lyric_tail = nm.group(2).lstrip()
+                start2 = text.find(lyric_tail, lead_ws + len(nm.group(1)) + 1)
+                if start2 > 0:
+                    clean_words = _strip_word_prefix(clean_words, start2)
+                    if not clean_words:
+                        continue
+                    text = "".join(w[2] for w in clean_words)
         tr = ""
         if tr_keys:
             i = bisect.bisect_left(tr_keys, line_start)
@@ -752,7 +1010,15 @@ def _qq_word_lines(data: dict, title: str = ""):
                         best = (d, tr_keys[jj])
             if best is not None:
                 tr = tr_map[best[1]]
-        item = {"t": int(line_start), "e": int(max(line_end, line_start)),
+        raw_end = int(max(line_end, line_start))
+        last_word_end = max(int(w[1]) for w in clean_words)
+        # QRC 的行 duration 常把后面的纯伴奏/间奏也包进去（如《说好不哭》「…让我走」后还有 12 秒伴奏），
+        # 若直接当 e 用，最后一句会在间奏里一直保持全亮；收尾到最后一个字的结束时间更符合实际演唱。
+        if last_word_end > int(line_start):
+            end_eff = min(raw_end, last_word_end) if raw_end > int(line_start) else last_word_end
+        else:
+            end_eff = raw_end
+        item = {"t": int(line_start), "e": int(end_eff),
                 "text": text, "tr": tr, "w": clean_words,
                 "bg": bool(is_bg)}
         if role:
@@ -803,9 +1069,9 @@ def fetch_lyrics(title: str, artist: str, duration_ms: float = 0, album: str = "
     res = None
     responded = False
     last_err = None
-    # 优先 Apple Music 原生 TTML：逐字最准、合唱重叠与背景和声都在；
-    # 词库没有时退回 QQ QRC（逐字）→ QQ LRC → LRCLIB → 网易云
-    for fn in (_search_amll, _search_qq, _search_lrclib, _search_netease):
+    # 优先 Apple Music 官方 TTML（直接读 AppleMusic.exe 已加载的内存歌词）：逐字最准、合唱重叠与
+    # 背景和声都在，且覆盖 AMLL 没收录的歌；再回退 AMLL 镜像 → QQ QRC → QQ LRC → LRCLIB → 网易云
+    for fn in (_search_apple_mem, _search_amll, _search_qq, _search_lrclib, _search_netease):
         try:
             r = fn(title, artist_disp, dur_s, album)
             responded = True

@@ -8,3 +8,5 @@ winrt-Windows.Storage.Streams>=3.0
 zhconv>=1.4
 # Apple Music 内部时钟：未知版本 CoreMedia.dll 序言动态分析
 capstone>=5.0
+# 读取播放队列（下一首歌名/歌手）：Windows UI Automation COM 封装
+comtypes>=1.5
