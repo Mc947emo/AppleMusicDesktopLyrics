@@ -4,6 +4,8 @@
 
 > 非官方项目，与 Apple 公司无关，仅供个人学习与交流；请支持正版 Apple Music。
 
+**演示视频**：[B站 · AppleMusic桌面歌词](https://www.bilibili.com/video/BV1QjUHzDEdK/)
+
 当前版本：**R1.0.2**
 
 > R1.0.2 更新：歌曲最后一句唱完后显示**下一首歌的歌名和歌手**（从 Apple Music 播放队列读取，队列为空时显示「已是最后一首」）。
