@@ -81,15 +81,48 @@ def make_tray_icon() -> QIcon:
 
 
 class LyricsService(QObject):
-    """后台抓歌词（缓存命中时同步返回）。"""
-    loaded = Signal(str, object)
+    """后台抓歌词（缓存命中时同步返回）。
+
+    代际号（generation）：每次 request 递增；抓取/补校/重试线程写缓存、emit 前
+    都校验自己仍是最新一代，防止同一首歌的旧线程（force 重搜、切走又切回）
+    覆盖新结果或复活已删除的缓存。
+    """
+    loaded = Signal(int, str, object)   # generation, cache_key, data
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._upgrading = set()
+        self._gen = 0
+        self._gen_lock = threading.Lock()
+        self._upgrading: dict[str, int] = {}   # key -> 正在补校的代际号
         self._upgrading_lock = threading.Lock()
 
-    def _maybe_schedule_apple_upgrade(self, key: str, title: str, artist: str,
+    @property
+    def current_gen(self) -> int:
+        with self._gen_lock:
+            return self._gen
+
+    def _is_current(self, gen: int) -> bool:
+        with self._gen_lock:
+            return gen == self._gen
+
+    def _commit(self, gen: int, key: str, title: str, artist: str, duration_ms: int,
+                out: dict, album: str = "", allow_retry: bool = False) -> bool:
+        """校验与提交在同一临界区：防止旧线程通过 gen 检查后、新请求到达前的
+        毫秒级窗口里写缓存/刷显示/顶替 _upgrading 映射。"""
+        with self._gen_lock:
+            if gen != self._gen:
+                return False
+            if out.get("lines"):
+                lyrics.save_cache(title, artist, out)
+            self.loaded.emit(gen, key, out)
+            if out.get("not_found"):
+                if allow_retry:
+                    self._schedule_notfound_retry(gen, key, title, artist, duration_ms, album)
+            else:
+                self._maybe_schedule_apple_upgrade(gen, key, title, artist, duration_ms, out)
+            return True
+
+    def _maybe_schedule_apple_upgrade(self, gen: int, key: str, title: str, artist: str,
                                       duration_ms: int, data):
         """非官方 TTML 歌词先用着，后台再补查一次官方 TTML（切歌后 Apple 可能晚 1-3 秒才加载）。"""
         if not isinstance(data, dict) or not data.get("lines"):
@@ -97,58 +130,95 @@ class LyricsService(QObject):
         if data.get("source") == "Apple Music 官方TTML":
             return
         with self._upgrading_lock:
-            if key in self._upgrading:
+            if self._upgrading.get(key) == gen:
                 return
-            self._upgrading.add(key)
+            # 新代际直接顶替：旧补校线程会在下一轮检查时自行退出
+            self._upgrading[key] = gen
         ref_lines = data["lines"]
 
         def work():
             try:
                 time.sleep(1.0)
+                if not self._is_current(gen):
+                    return
                 duration_s = (float(duration_ms) / 1000.0) if duration_ms else None
                 res = lyrics.search_apple_mem_with_ref(
-                    title, artist, duration_s, ref_lines, attempts=4, sleep_s=0.45)
+                    title, artist, duration_s, ref_lines, attempts=4, sleep_s=0.45,
+                    should_continue=lambda: self._is_current(gen))
                 if not res or not res.get("lines"):
                     return
                 out = {"v": lyrics.CACHE_VERSION, "title": title, "artist": artist,
                        "source": res.get("source") or "Apple Music 官方TTML",
                        "kind": "word", "lines": res["lines"]}
-                lyrics.save_cache(title, artist, out)
-                logging.info("官方 TTML 后台补校已替换: %s - %s | %d 行",
-                             title, artist, len(out["lines"]))
-                self.loaded.emit(key, out)
+                with self._gen_lock:
+                    if gen != self._gen:
+                        return
+                    lyrics.save_cache(title, artist, out)
+                    logging.info("官方 TTML 后台补校已替换: %s - %s | %d 行",
+                                 title, artist, len(out["lines"]))
+                    self.loaded.emit(gen, key, out)
             except Exception as e:
                 logging.debug("官方 TTML 后台补校异常 %s - %s: %r", title, artist, e)
             finally:
                 with self._upgrading_lock:
-                    self._upgrading.discard(key)
+                    if self._upgrading.get(key) == gen:
+                        del self._upgrading[key]
 
-        threading.Thread(target=work, name="apple-ttml-upgrade", daemon=True).start()
+        try:
+            threading.Thread(target=work, name="apple-ttml-upgrade", daemon=True).start()
+        except Exception:
+            with self._upgrading_lock:
+                if self._upgrading.get(key) == gen:
+                    del self._upgrading[key]
+            raise
+
+    def _schedule_notfound_retry(self, gen: int, key: str, title: str, artist: str,
+                                 duration_ms: int, album: str):
+        """「暂无歌词」也可能是官方 TTML 晚到 / 网络抖动：2 秒后完整重抓一次（仅一次）。"""
+        def work():
+            try:
+                time.sleep(2.0)
+                if not self._is_current(gen):
+                    return
+                data = lyrics.fetch_lyrics(title, artist, duration_ms, album,
+                                           should_continue=lambda: self._is_current(gen))
+                if data is None:
+                    return
+                logging.info("暂无歌词延迟重试命中: %s - %s | %s", title, artist, data.get("source"))
+                self._commit(gen, key, title, artist, duration_ms, data, album)
+            except Exception as e:
+                logging.debug("暂无歌词延迟重试异常 %s - %s: %r", title, artist, e)
+
+        threading.Thread(target=work, name="lyrics-notfound-retry", daemon=True).start()
 
     def request(self, title: str, artist: str, duration_ms: int, force: bool = False, album: str = ""):
+        with self._gen_lock:
+            self._gen += 1
+            gen = self._gen
         key = lyrics.cache_key(title, artist)
         if not force:
             cached = lyrics.load_cache(title, artist)
             if cached is not None:
-                self.loaded.emit(key, cached)
-                self._maybe_schedule_apple_upgrade(key, title, artist, duration_ms, cached)
+                self.loaded.emit(gen, key, cached)
+                self._maybe_schedule_apple_upgrade(gen, key, title, artist, duration_ms, cached)
                 return
 
         def work():
             try:
-                data = lyrics.fetch_lyrics(title, artist, duration_ms, album)
+                data = lyrics.fetch_lyrics(title, artist, duration_ms, album,
+                                           should_continue=lambda: self._is_current(gen))
                 if data is None:
                     # 不缓存「暂无歌词」：之前缓存过一次失败后，换源/修正匹配也不会重新抓
                     out = {"v": lyrics.CACHE_VERSION, "title": title, "artist": artist,
                            "source": "", "lines": [], "not_found": True}
                 else:
                     out = data
-                    lyrics.save_cache(title, artist, out)
-                self.loaded.emit(key, out)
-                self._maybe_schedule_apple_upgrade(key, title, artist, duration_ms, out)
+                self._commit(gen, key, title, artist, duration_ms, out, album, allow_retry=True)
             except Exception as e:
                 logging.warning("获取歌词失败 %s - %s: %r", title, artist, e)
-                self.loaded.emit(key, {"error": True})
+                with self._gen_lock:
+                    if gen == self._gen:
+                        self.loaded.emit(gen, key, {"error": True})
 
         threading.Thread(target=work, name="lyrics-fetch", daemon=True).start()
 
@@ -169,6 +239,11 @@ class Controller(QObject):
             self.settings["song_offsets"] = {}
             self.settings["clock_v102"] = True
             logging.info("T1.0.02 时钟升级：清空旧版按歌偏移")
+        # cache_key 改为保留版本信息（Live/feat 不再撞 key）：旧 key 的按歌偏移无法映射，清空一次
+        if not self.settings.get("cache_key_v2"):
+            self.settings["song_offsets"] = {}
+            self.settings["cache_key_v2"] = True
+            logging.info("cache_key v2：清空旧 key 的按歌偏移（一次性迁移）")
         self.service = LyricsService()
         self.worker = SmtcWorker()
         self.control = SmtcControl()
@@ -464,7 +539,9 @@ class Controller(QObject):
         except Exception:
             pass
 
-    def on_lyrics_loaded(self, key: str, data):
+    def on_lyrics_loaded(self, gen: int, key: str, data):
+        if gen != self.service.current_gen:
+            return   # 旧代际结果（force 重搜/切走又切回后的过期线程）
         title, artist = self.window.current_key()
         if lyrics.cache_key(title, artist) != key:
             return   # 过期请求
@@ -636,7 +713,10 @@ class Controller(QObject):
             pass
         try:
             self.worker.stop()
-            self.worker.wait(1500)
+            if not self.worker.wait(1500):
+                # WinRT await 可能卡住：再等一轮，仍不退出就记日志（不强拆运行中的 QThread）
+                if not self.worker.wait(2500):
+                    logging.warning("SMTC 线程未在 4 秒内退出")
         except Exception:
             pass
         try:
@@ -645,7 +725,9 @@ class Controller(QObject):
             pass
         try:
             self.control.stop()
-            self.control.wait(800)
+            if not self.control.wait(800):
+                if not self.control.wait(1500):
+                    logging.warning("SMTC 控制线程未在 2.3 秒内退出")
         except Exception:
             pass
         self.tray.hide()

@@ -25,6 +25,10 @@ SW_RESTORE = 9
 # 读取队列时临时「最小化可见」的窗口集合：避免被自动取消隐藏逻辑误判为用户重新打开了 Apple Music
 _temp_lock = threading.Lock()
 _temp_revealed: set[int] = set()
+_temp_counts: dict[int, int] = {}   # hwnd -> 临时显示引用计数（最后一个结束者才重新隐藏）
+# WS_EX_NOACTIVATE 事务：引用计数 + 首个 owner 保存的原样式，防并发重入互相提前恢复
+_na_lock = threading.RLock()
+_na_state: dict[int, list] = {}     # hwnd -> [refcount, original_exstyle]
 
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
@@ -138,27 +142,49 @@ def get_window_pid(hwnd) -> int:
 def begin_no_activate(hwnd):
     """读取队列前临时加 WS_EX_NOACTIVATE，防止 UIA Toggle 把 Apple Music 抢到前台。
 
-    返回原 GWL_EXSTYLE（用于恢复）；失败返回 None。
+    引用计数：首个调用者保存原样式并设置标志位，最后一个结束者才恢复。
+    返回原 GWL_EXSTYLE（兼容旧调用签名）；失败返回 None。
     """
     if not hwnd:
         return None
-    try:
-        old = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        new = (old & 0xFFFFFFFF) | WS_EX_NOACTIVATE
-        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, _signed32(new))
-        return int(old) & 0xFFFFFFFF
-    except Exception as e:
-        logging.warning("临时设置 WS_EX_NOACTIVATE 失败: %r", e)
-        return None
+    hwnd = int(hwnd)
+    with _na_lock:
+        try:
+            st = _na_state.get(hwnd)
+            if st:
+                st[0] += 1
+                return st[1]
+            old = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE)) & 0xFFFFFFFF
+            new = old | WS_EX_NOACTIVATE
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, _signed32(new))
+            _na_state[hwnd] = [1, old]
+            return old
+        except Exception as e:
+            logging.warning("临时设置 WS_EX_NOACTIVATE 失败: %r", e)
+            return None
 
 
-def end_no_activate(hwnd, old_style) -> None:
-    if not hwnd or old_style is None:
+def end_no_activate(hwnd, old_style=None) -> None:
+    if not hwnd:
         return
-    try:
-        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, _signed32(int(old_style)))
-    except Exception as e:
-        logging.warning("恢复 GWL_EXSTYLE 失败: %r", e)
+    hwnd = int(hwnd)
+    with _na_lock:
+        st = _na_state.get(hwnd)
+        if not st:
+            return
+        st[0] -= 1
+        if st[0] > 0:
+            return
+        orig = st[1]
+        del _na_state[hwnd]
+        try:
+            # 只清我们设置的位：读回当前样式，原样式没有 NOACTIVATE 才清掉
+            cur = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE)) & 0xFFFFFFFF
+            if not (orig & WS_EX_NOACTIVATE):
+                cur &= ~WS_EX_NOACTIVATE
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, _signed32(cur))
+        except Exception as e:
+            logging.warning("恢复 GWL_EXSTYLE 失败: %r", e)
 
 
 def get_foreground_window() -> int:
@@ -169,7 +195,7 @@ def get_foreground_window() -> int:
 
 
 def force_foreground(hwnd) -> bool:
-    """后台进程尝试把 hwnd 恢复为前台窗口（读取队列后的兜底，不改变窗口 Z 序）。"""
+    """后台进程尝试把 hwnd 恢复为前台窗口（读取队列后的兜底，会 BringWindowToTop 置顶）。"""
     if not hwnd or not user32.IsWindow(hwnd):
         return False
     try:
@@ -267,12 +293,19 @@ def begin_temp_reveal(hwnd=None):
     """隐藏状态下读取 UIA 前，临时把窗口以「最小化、不激活」显示出来。
 
     SW_HIDE 后 WinUI 的 UIA 树会整体消失；最小化状态 UIA 可用，窗口本身不会弹到前台。
+    引用计数：只有首个调用者真正显示窗口，最后一个结束者才重新隐藏。
     """
     hwnd = hwnd or find_main_window()
     if not hwnd:
         return None
+    hwnd = int(hwnd)
     with _temp_lock:
-        _temp_revealed.add(int(hwnd))
+        cnt = _temp_counts.get(hwnd, 0)
+        _temp_counts[hwnd] = cnt + 1
+        _temp_revealed.add(hwnd)
+        first = cnt == 0
+    if not first:
+        return hwnd
     try:
         user32.ShowWindow(hwnd, SW_SHOWMINNOACTIVE)
         for _ in range(20):
@@ -281,24 +314,44 @@ def begin_temp_reveal(hwnd=None):
             time.sleep(0.015)
     except Exception:
         with _temp_lock:
-            _temp_revealed.discard(int(hwnd))
+            n = _temp_counts.get(hwnd, 1) - 1
+            if n <= 0:
+                _temp_counts.pop(hwnd, None)
+                _temp_revealed.discard(hwnd)
+            else:
+                _temp_counts[hwnd] = n
         raise
     return hwnd
 
 
 def end_temp_reveal(hwnd=None, hide: bool = True) -> None:
-    """结束临时最小化读取：按原状态重新隐藏，并清除临时显示标记。"""
+    """结束临时最小化读取：最后一个结束者按原状态重新隐藏，并清除临时显示标记。"""
     hwnd = hwnd or find_main_window()
+    if not hwnd:
+        return
+    hwnd = int(hwnd)
+    with _temp_lock:
+        cnt = _temp_counts.get(hwnd, 0)
+        if cnt <= 0:
+            _temp_revealed.discard(hwnd)
+            return
+        if cnt > 1:
+            _temp_counts[hwnd] = cnt - 1
+            return
+        _temp_counts.pop(hwnd, None)
     try:
-        if hwnd and hide:
+        if hide:
             user32.ShowWindow(hwnd, SW_HIDE)
             if is_window_visible(hwnd):
                 time.sleep(0.02)
                 user32.ShowWindow(hwnd, SW_HIDE)
     finally:
-        if hwnd:
-            with _temp_lock:
-                _temp_revealed.discard(int(hwnd))
+        with _temp_lock:
+            if hide and is_window_visible(hwnd):
+                # 重新隐藏失败：保留标记，避免轮询把「其实还可见」误判为用户重新打开
+                logging.warning("临时显示后重新隐藏 Apple Music 失败，保留临时标记 0x%X", hwnd)
+            else:
+                _temp_revealed.discard(hwnd)
 
 
 def is_temp_revealed(hwnd=None) -> bool:

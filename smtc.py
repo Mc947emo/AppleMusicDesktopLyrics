@@ -14,6 +14,7 @@ import asyncio
 import datetime
 import logging
 import queue
+import threading
 import time
 
 from PySide6.QtCore import QThread, Signal
@@ -99,10 +100,10 @@ class SmtcWorker(QThread):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._stop = False
+        self._stop = threading.Event()
 
     def stop(self):
-        self._stop = True
+        self._stop.set()
 
     def run(self):
         try:
@@ -124,7 +125,7 @@ class SmtcWorker(QThread):
         last_lu = None
         est = _ClockEstimator()
 
-        while not self._stop:
+        while not self._stop.is_set():
             try:
                 session = None
                 for s in mgr.get_sessions():
@@ -207,13 +208,17 @@ class SmtcControl(QThread):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._q: "queue.Queue[str]" = queue.Queue()
-        self._stop = False
+        self._stop = threading.Event()
 
     def send(self, cmd: str):
         self._q.put(str(cmd))
 
     def stop(self):
-        self._stop = True
+        self._stop.set()
+        try:
+            self._q.put_nowait("__stop__")   # 哨兵：立即唤醒 30ms 轮询中的循环
+        except Exception:
+            pass
 
     def run(self):
         try:
@@ -225,12 +230,14 @@ class SmtcControl(QThread):
         from winrt.windows.media.control import (
             GlobalSystemMediaTransportControlsSessionManager as SessionManager,
         )
-        while not self._stop:
+        while not self._stop.is_set():
             try:
                 cmd = self._q.get_nowait()
             except queue.Empty:
                 await asyncio.sleep(0.03)
                 continue
+            if cmd == "__stop__":
+                break
             try:
                 mgr = await SessionManager.request_async()
                 session = None

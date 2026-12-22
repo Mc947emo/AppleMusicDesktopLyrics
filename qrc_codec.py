@@ -275,9 +275,6 @@ def decrypt_qrc_hex(encrypted_hex: str) -> str:
     return dec.decode("utf-8", "replace")
 
 
-_TAG_RE = re.compile(r"<\s*(?:\?xml|QrcInfos|Lyric_\d|/?QrcInfos)[^>]*>", re.S)
-
-
 def extract_qrc_lines_text(decrypted: str) -> str:
     """解密结果外面常包一层 XML（<Lyric_1 LyricContent=\"...\"/>），抽出里层的 QRC 行文本。
 

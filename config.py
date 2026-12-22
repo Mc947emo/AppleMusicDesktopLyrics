@@ -32,6 +32,8 @@ DEFAULTS = {
     "song_offsets": {},
     # 旧版时钟偏移迁移标记：必须保存在设置里，否则每次启动都会把 song_offsets 清空
     "clock_v102": False,
+    # cache_key v2（保留版本信息）迁移标记：同上，必须在 DEFAULTS 里才能跨重启保留
+    "cache_key_v2": False,
 }
 
 

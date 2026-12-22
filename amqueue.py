@@ -211,14 +211,18 @@ def read_next_song_once(uia_bundle=None):
             time.sleep(0.05)   # 等 WinUI 在最小化可见状态下恢复 UIA 树
         return _read_next_song(uia, UIA, hwnd)
     finally:
+        # 读取刚结束时的前台快照：兜底恢复只认「读取期间变成 Apple Music、且现在仍是那个窗口」，
+        # 用户在读取结束后才切走的窗口不会被误抢（比单纯按 PID 判断更窄）
+        fg_after = amwindow.get_foreground_window()
         try:
             if revealed:
                 amwindow.end_temp_reveal(revealed, hide=True)
         finally:
             amwindow.end_no_activate(hwnd, old_exstyle)
-            # 兜底：若焦点还是被 Apple Music 某个窗口占着，就还给读取前的前台窗口。
-            # 仅在当前焦点属于 Apple Music 进程时才还，避免抢回用户中途主动切换的窗口。
-            if prev_fg and prev_fg != amwindow.get_foreground_window():
+            cur = amwindow.get_foreground_window()
+            if (prev_fg and cur != prev_fg and cur == fg_after
+                    and amwindow.get_window_pid(cur) == am_pid
+                    and amwindow.get_window_pid(prev_fg) != am_pid):
                 if amwindow.restore_foreground(prev_fg, only_if_pid=am_pid):
                     logging.info("读取下一首后恢复原前台窗口 hwnd=%s", prev_fg)
 

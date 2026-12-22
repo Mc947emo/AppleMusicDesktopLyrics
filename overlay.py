@@ -15,7 +15,7 @@ FONT_FAMILY = "Microsoft YaHei UI"
 
 C_BASE = QColor(255, 255, 255, 130)      # 当前行：还没唱到的字
 C_HILITE = QColor(255, 255, 255, 255)    # 当前行：已经唱到的字
-C_NEXT = QColor(255, 255, 255, 172)      # 兼容保留：下一行
+C_NEXT = QColor(255, 255, 255, 172)      # 下一行预览颜色
 C_TRANS = QColor(255, 255, 255, 215)     # 翻译
 C_DIM = QColor(255, 255, 255, 195)       # 提示文字
 C_HEADER = QColor(255, 255, 255, 230)    # 顶部「歌名 · 歌手」
@@ -32,6 +32,14 @@ SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
 SWP_NOOWNERZORDER = 0x0200
 
+# SetWindowPos 签名只在模块加载时绑定一次（原来每 250ms 重绑纯属浪费）
+_user32 = ctypes.windll.user32
+_user32.SetWindowPos.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+]
+_user32.SetWindowPos.restype = ctypes.c_int
+
 MODE_TEXT = {
     "idle": "♪ 等待 Apple Music 播放…",
     "loading": "♪ 正在加载歌词…",
@@ -42,7 +50,8 @@ MODE_TEXT = {
 # 前奏/间奏超过这个时长就显示 •••，避免句间 0.3s 的换气空隙也闪出间奏符号
 INTERLUDE_GAP_MS = 1500.0
 # 逐字弹跳（按 Apple Music 小窗逐帧录屏实测复刻）：
-# 每个字/词开唱后约 0.5s 内完成一次上浮放大：约 0.27s 到顶，随后平滑回落落定；
+# 短字（≤310ms）开唱后约 0.5s 内完成一次上浮放大：约 0.27s 到顶，随后平滑回落落定；
+# 拖长音（R&B 哼唱等）顶点保持到该字真正唱完，再沿 190ms 曲线回落；
 # 放大 17%（以底部中心为锚点，字顶约上移 25% 字高、字底仅上移约 8%），唱完后保持约 4% 的轻微放大上提。
 WORD_BOUNCE_MS = 500.0
 WORD_BOUNCE_RISE = 0.48    # 前 48% 时间升到最高点（约 240ms）
@@ -51,6 +60,9 @@ WORD_BOUNCE_LIFT = 0.085   # 弹跳额外上浮幅度 = 字号 × 该比例
 WORD_BOUNCE_SCALE = 0.13   # 弹跳额外放大 13%（叠加唱完后的 4% 常驻放大，峰值共 17%）
 WORD_SUNG_SCALE = 0.04     # 已唱字常驻轻微放大（Apple 实测约 3.7%）
 WORD_SUNG_LIFT = 0.05      # 已唱字常驻轻微上提 = 字号 × 该比例
+WORD_BOUNCE_FALL_MS = WORD_BOUNCE_MS * (1.0 - WORD_BOUNCE_HOLD)   # 回落段约 190ms
+WORD_LONG_HOLD_MIN_MS = WORD_BOUNCE_MS * WORD_BOUNCE_HOLD         # 短字顶点保持下限 310ms
+MAX_WORD_HOLD_MS = 6000.0  # 脏时间戳保护：单字峰值保持上限（正常长音远小于此）
 # 间奏 ••• 呼吸脉冲：周期约 3.9 秒（按《明明就》前奏录屏实测的 4.5/8.5/12.4/16.3/19.9s 峰值对齐）
 INTERLUDE_PULSE_MS = 3900.0
 INTERLUDE_PULSE_PHASE_MS = 1310.0
@@ -280,15 +292,9 @@ class LyricsWindow(QWidget):
             return
         try:
             hwnd = int(self.winId())
-            user32 = ctypes.windll.user32
-            user32.SetWindowPos.argtypes = [
-                ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
-            ]
-            user32.SetWindowPos.restype = ctypes.c_int
             flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
-            user32.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(HWND_TOPMOST & 0xFFFFFFFFFFFFFFFF),
-                                0, 0, 0, 0, flags)
+            _user32.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(HWND_TOPMOST & 0xFFFFFFFFFFFFFFFF),
+                                 0, 0, 0, 0, flags)
         except Exception:
             pass
 
@@ -840,11 +846,13 @@ class LyricsWindow(QWidget):
         普通短字沿用 Apple Music 实测的 500ms 时序（240ms 升到顶 + 70ms 顶点 + 190ms 回落）。
         R&B 拖长音/哼唱：顶点保持到该字/词真正唱完（word_dur_ms），再沿原来的 190ms
         曲线回落——例如 1.66s 的「回」会保持抬起约 1.66s 再落下，而不是 0.5s 就结束。
+        脏时间戳保护：单字保持上限 MAX_WORD_HOLD_MS，防止 we 错标到整句/整曲末尾时
+        该字几十秒卡在峰值 1.17 倍。
         """
         rise_ms = WORD_BOUNCE_MS * WORD_BOUNCE_RISE
-        base_hold_end = WORD_BOUNCE_MS * WORD_BOUNCE_HOLD
-        fall_ms = max(1.0, WORD_BOUNCE_MS - base_hold_end)
-        hold_end = max(base_hold_end, max(0.0, float(word_dur_ms or 0.0)))
+        fall_ms = max(1.0, WORD_BOUNCE_FALL_MS)
+        dur = min(max(0.0, float(word_dur_ms or 0.0)), MAX_WORD_HOLD_MS)
+        hold_end = max(WORD_LONG_HOLD_MIN_MS, dur)
         total_ms = hold_end + fall_ms
         if age_ms <= 0.0 or age_ms >= total_ms:
             return 0.0
@@ -869,7 +877,8 @@ class LyricsWindow(QWidget):
         sw = stroke if stroke is not None else max(3.0, font.pixelSize() * 0.13)
         metrics = self._word_metrics(words, font)
         fm = QFontMetricsF(font)
-        full_w = fm.horizontalAdvance(text)
+        # 整行宽度直接用逐字缓存的累计前缀宽（末字 w1），不再每帧重算 horizontalAdvance
+        full_w = metrics[-1][4] if metrics else fm.horizontalAdvance(text)
         line_left = cx - full_w / 2.0
         line_bottom = top + fm.height()
         fs = font.pixelSize()
@@ -884,10 +893,17 @@ class LyricsWindow(QWidget):
             age = pos_ms - ws
             wave = self._word_bounce_wave(age, we - ws) if bounce else 0.0
             # 该字本身的扫光进度：0=未唱，1=已唱完
-            if pos_ms >= we:
-                wprog = 1.0
-            elif pos_ms > ws and we > ws:
-                wprog = max(0.0, min(1.0, age / float(we - ws)))
+            if we > ws:
+                if pos_ms >= we:
+                    wprog = 1.0
+                elif pos_ms > ws:
+                    wprog = max(0.0, min(1.0, age / float(we - ws)))
+                else:
+                    wprog = 0.0
+            elif pos_ms >= ws:
+                # 零时长字（we==ws，脏时间戳被钳平）：已唱放大态随弹跳渐入，
+                # 避免 wprog 从 0 瞬跳 1 带来约 4% 的缩放/上提跳变
+                wprog = max(0.0, min(1.0, age / WORD_LONG_HOLD_MIN_MS))
             else:
                 wprog = 0.0
             scale = 1.0 + WORD_SUNG_SCALE * wprog + WORD_BOUNCE_SCALE * wave

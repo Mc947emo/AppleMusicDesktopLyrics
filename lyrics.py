@@ -16,6 +16,7 @@ import hashlib
 import html
 import json
 import logging
+import os
 import re
 import ssl
 import threading
@@ -29,8 +30,9 @@ import config
 import qrc_codec
 import ttml_codec
 
-# 缓存结构版本：5 = 新增 Apple Music 官方 TTML（进程内存读取）为最高优先级源
-CACHE_VERSION = 5
+# 缓存结构版本：6 = 官方 TTML 必须文本校验 + cache_key 保留版本信息（Live/feat 不再撞 key）。
+# 升 6 让旧版可能错认的官方 TTML 缓存（v5）全部失效重抓。
+CACHE_VERSION = 6
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -118,10 +120,20 @@ def clean_artist(artist: str) -> str:
     return a
 
 
+# 歌手分隔符：& / 、 , × 任意位置可分；x / with / feat / ft 必须是独立单词，
+# 否则 "Max" 会被拆成 "ma"、"Within Temptation" 会被拆坏，子串匹配再放大成错歌手。
+_ARTIST_SPLIT_RE = re.compile(
+    r"\s*(?:&|/|、|,|，|×)\s*"
+    r"|\s+(?:x|with)\s+"
+    r"|(?<![A-Za-z])(?:feat\.?|ft\.?)(?![A-Za-z])\s*",
+    re.I,
+)
+
+
 def _primary_artist(artist: str) -> str:
     """取第一顺位歌手作为搜索词（「周杰伦 & 五月天 阿信」→「周杰伦」）。"""
     raw = clean_artist(artist)
-    parts = re.split(r"\s*(?:&|/|、|,|，|feat\.?|ft\.?|×|with)\s*", raw, flags=re.I)
+    parts = _ARTIST_SPLIT_RE.split(raw)
     for p in parts:
         if p.strip():
             return p.strip()
@@ -130,7 +142,7 @@ def _primary_artist(artist: str) -> str:
 
 def _artist_tokens(artist: str) -> list[str]:
     raw = clean_artist(artist)
-    parts = re.split(r"\s*(?:&|/|、|,|，|feat\.?|ft\.?|×|x|with)\s*", raw, flags=re.I)
+    parts = _ARTIST_SPLIT_RE.split(raw)
     out = []
     for p in parts:
         n = _norm_s(p)
@@ -505,9 +517,14 @@ def _search_amll(title: str, artist: str, duration_s: float | None, album: str =
 # 比 AMLL 镜像覆盖更全（例如周杰伦《说好不哭》AMLL 没收录，Apple Music 自己却有）。
 _APPLE_MEM_LOCK = threading.Lock()
 _APPLE_MEM_PREV = {"key": None, "hashes": set()}
+# 无本地参照文本时暂存的候选：等 fetch_lyrics 拿到回退源歌词后再做一次文本校验。
+# 按 cache_key 隔离：快速切歌时旧歌的搜索不会覆盖当前歌的暂存候选
+_APPLE_PENDING: dict[str, list] = {}
 _APPLE_MEM_TIMEOUT_TRIES = 4
 _APPLE_MEM_RETRY_SLEEP = 0.25
-_APPLE_TTML_DUR_TOL = 2.5      # SMTC 时长常按秒取整，预留 2.5 秒误差
+_APPLE_TTML_DUR_TOL = 2.5      # SMTC 时长常按秒取整，预留 2.5 秒误差（闭区间：恰好 2.5s 通过）
+APPLE_MATCH_MIN_DICE = 0.35    # 官方 TTML 与参照文本的最低 bigram Dice 相似度
+APPLE_MATCH_MIN_MARGIN = 0.08  # 多份不同文本候选时，最优必须领先次优的最小差值
 
 
 def _norm_lyric_blob(text: str) -> str:
@@ -557,44 +574,55 @@ def _load_any_cache_lines(title: str, artist: str):
 
 
 def _duration_matches(cands: list[dict], duration_s: float | None):
+    """返回 [(时长差, 候选)]，按时长差升序。
+
+    已知当前歌时长时，直接过滤掉时长未知（0/缺失）的候选——它们无法用时长佐证，
+    仅凭文本相似度胜出会放大错配风险；当前歌时长未知时才保留全部候选。
+    """
     out = []
     for c in cands:
         dur_ms = int(c.get("duration_ms") or 0)
-        if duration_s and dur_ms:
+        if duration_s:
+            if not dur_ms:
+                continue
             diff = abs(dur_ms / 1000.0 - float(duration_s))
             if diff > _APPLE_TTML_DUR_TOL:
                 continue
         else:
-            diff = 999.0 if not dur_ms else 0.0
+            diff = 0.0
         out.append((diff, c))
     out.sort(key=lambda x: x[0])
-    return [c for _, c in out]
+    return out
 
 
-def _search_apple_mem(title: str, artist: str, duration_s: float | None, album: str = ""):
-    """最高优先级：只读提取 AppleMusic.exe 内存里的官方 TTML。"""
-    with _APPLE_MEM_LOCK:
-        return _search_apple_mem_locked(title, artist, duration_s, album)
+def _pick_verified_apple_candidate(matches: list, rb: str, verbose: bool = True):
+    """对候选 TTML 做文本校验，绝不凭时长直接认领（不同歌曲可能同为 4:16）。
 
-
-def _pick_verified_apple_candidate(matches: list[dict], rb: str, verbose: bool = True):
-    """对候选 TTML 做文本校验，绝不凭时长直接认领（不同歌曲可能同为 4:16）。"""
+    matches 为 [(时长差, 候选)]。同一首歌的多份序列化（sha1 不同但正文相同）先按文本去重，
+    不参与「领先次优」比较；排序键 (-相似度, 时长差)，相似度接近时时长更接近者优先。
+    """
     scored = []
-    for c in matches[:8]:
+    for diff, c in matches[:8]:
         lines = _ttml_lines_from_text(c["raw"])
         if not lines:
             continue
-        sim = _bigram_dice(_lines_text_blob(lines), rb)
-        scored.append((sim, c, lines))
+        blob = _lines_text_blob(lines)
+        sim = _bigram_dice(blob, rb)
+        scored.append((sim, diff, c, lines, blob))
     if not scored:
         return None
-    scored.sort(key=lambda x: -x[0])
-    best_sim, best_c, best_lines = scored[0]
-    second = scored[1][0] if len(scored) > 1 else 0.0
-    if best_sim >= 0.35 and (len(scored) == 1 or best_sim - second >= 0.08):
+    by_blob = {}
+    for item in scored:
+        cur = by_blob.get(item[4])
+        if cur is None or item[1] < cur[1]:
+            by_blob[item[4]] = item
+    uniq = sorted(by_blob.values(), key=lambda x: (-x[0], x[1]))
+    best_sim, _best_diff, best_c, best_lines, _blob = uniq[0]
+    second = uniq[1][0] if len(uniq) > 1 else 0.0
+    if best_sim >= APPLE_MATCH_MIN_DICE and (len(uniq) == 1 or best_sim - second >= APPLE_MATCH_MIN_MARGIN):
         if verbose:
-            logging.info("AppleMusic 内存 TTML 文本校验通过：候选 %d 份，相似度 %.2f/%.2f",
-                         len(matches), best_sim, second)
+            logging.info("AppleMusic 内存 TTML 文本校验通过：候选 %d 份（不同文本 %d），相似度 %.2f/%.2f",
+                         len(matches), len(uniq), best_sim, second)
         return _make_apple_result(best_lines, best_c)
     if verbose:
         logging.info("AppleMusic 内存 TTML 文本校验不通过：候选 %d 份，最高相似度 %.2f（可能是上一首残留）",
@@ -602,23 +630,43 @@ def _pick_verified_apple_candidate(matches: list[dict], rb: str, verbose: bool =
     return None
 
 
+def _verify_pending_apple(title: str, artist: str, ref_lines):
+    """后置校验：无本地参照时暂存的官方候选，等回退源歌词到手后再核对一次。"""
+    key = cache_key(title, artist)
+    with _APPLE_MEM_LOCK:
+        matches = _APPLE_PENDING.pop(key, None) or []
+    rb = _lines_text_blob(ref_lines)
+    if not rb or not matches:
+        return None
+    res = _pick_verified_apple_candidate(matches, rb, verbose=True)
+    if res:
+        logging.info("AppleMusic 官方 TTML 后置校验成功（以回退源歌词为参照）")
+    return res
+
+
 def search_apple_mem_with_ref(title: str, artist: str, duration_s: float | None,
-                              ref_lines: list, attempts: int = 4, sleep_s: float = 0.45):
-    """后台用已显示的歌词作参照，再找一次当前歌的官方 TTML（处理切歌后才加载完的情况）。"""
+                              ref_lines: list, attempts: int = 4, sleep_s: float = 0.45,
+                              should_continue=None):
+    """后台用已显示的歌词作参照，再找一次当前歌的官方 TTML（处理切歌后才加载完的情况）。
+
+    should_continue：可选回调，每轮尝试前检查（代际过期时提前中止）。
+    """
     rb = _lines_text_blob(ref_lines)
     if not rb:
         return None
     for i in range(max(1, int(attempts))):
+        if should_continue is not None and not should_continue():
+            return None
         try:
-            with _APPLE_MEM_LOCK:
-                scan = amlyrics.scan_ttml()
-                if scan:
-                    matches = _duration_matches(scan, duration_s)
-                    if matches:
-                        res = _pick_verified_apple_candidate(matches, rb, verbose=False)
-                        if res:
-                            logging.info("AppleMusic 官方 TTML 后台补校成功：%s - %s", title, artist)
-                            return res
+            # scan_ttml 只读目标进程、无共享状态，不必持锁（避免与主搜索互相阻塞）
+            scan = amlyrics.scan_ttml()
+            if scan:
+                matches = _duration_matches(scan, duration_s)
+                if matches:
+                    res = _pick_verified_apple_candidate(matches, rb, verbose=False)
+                    if res:
+                        logging.info("AppleMusic 官方 TTML 后台补校成功：%s - %s", title, artist)
+                        return res
         except Exception as e:
             logging.debug("官方 TTML 后台补校异常 %s - %s: %r", title, artist, e)
         if i < attempts - 1:
@@ -626,93 +674,77 @@ def search_apple_mem_with_ref(title: str, artist: str, duration_s: float | None,
     return None
 
 
-def _search_apple_mem_locked(title: str, artist: str, duration_s: float | None, album: str = ""):
+def _search_apple_mem(title: str, artist: str, duration_s: float | None, album: str = "",
+                      should_continue=None):
+    """最高优先级：只读提取 AppleMusic.exe 内存里的官方 TTML。
+
+    参照文本只读本地缓存（任意版本），不在这里发网络请求：
+    离线 / QQ 不可用时不再卡住官方源；无参照的候选暂存到 _APPLE_PENDING，
+    由 fetch_lyrics 拿到回退源歌词后做后置校验（绝不无参照直接认领）。
+    should_continue：可选回调，每轮尝试前检查（代际过期时提前中止）。
+    """
     key = cache_key(title, artist)
-    prev_key = _APPLE_MEM_PREV.get("key")
-    prev_hashes = set(_APPLE_MEM_PREV.get("hashes") or set())
+    with _APPLE_MEM_LOCK:
+        prev_key = _APPLE_MEM_PREV.get("key")
+        prev_hashes = set(_APPLE_MEM_PREV.get("hashes") or set())
     changed_song = bool(prev_key) and prev_key != key
     tries = (_APPLE_MEM_TIMEOUT_TRIES if changed_song else 2)
-
-    ref_blob_cache = {"v": None}
-
-    def ref_blob():
-        if ref_blob_cache["v"] is not None:
-            return ref_blob_cache["v"]
-        blob = ""
-        lines = _load_any_cache_lines(title, artist)
-        if lines:
-            blob = _lines_text_blob(lines)
-        else:
-            # 没有旧缓存：抓一次 QQ 当参照，仅用来核对“这份 TTML 是不是当前歌”
-            try:
-                q = _search_qq(title, artist, duration_s, album)
-            except Exception:
-                q = None
-            if q:
-                if q.get("kind") == "word":
-                    blob = _lines_text_blob(q.get("lines"))
-                else:
-                    try:
-                        parsed = parse_lrc(q.get("lyric") or "")
-                        blob = _lines_text_blob([{"text": s} for _, s in parsed])
-                    except Exception:
-                        blob = ""
-        ref_blob_cache["v"] = blob
-        return blob
-
-    def pick_candidate(pool: list[dict]):
-        matches = _duration_matches(pool, duration_s)
-        if not matches:
-            return None
-        rb = ref_blob()
-        if not rb:
-            logging.info("AppleMusic 内存 TTML 有 %d 份时长接近但无参照文本，跳过", len(matches))
-            return None
-        return _pick_verified_apple_candidate(matches, rb, verbose=True)
+    rb = _lines_text_blob(_load_any_cache_lines(title, artist) or [])
 
     last_hashes = set()
+    pending = None
     try:
         for attempt in range(tries):
+            if should_continue is not None and not should_continue():
+                return None
             scan = amlyrics.scan_ttml()
             if scan is None:
                 return None
-            hashes = {c.get("sha1") for c in scan}
-            last_hashes = hashes
+            last_hashes = {c.get("sha1") for c in scan}
 
             if changed_song:
                 fresh = [c for c in scan if c.get("sha1") not in prev_hashes]
                 if fresh:
-                    res = pick_candidate(fresh)
-                    if res:
-                        return res
-                    # 新候选校验失败（可能是上一首残留/预加载的别首歌）→ 继续等下一轮
-                if not fresh and attempt < tries - 1:
+                    matches = _duration_matches(fresh, duration_s)
+                    if matches:
+                        if rb:
+                            res = _pick_verified_apple_candidate(matches, rb, verbose=True)
+                            if res:
+                                return res
+                            # 新候选校验失败（可能是上一首残留/预加载的别首歌）→ 继续等下一轮
+                        else:
+                            pending = matches
+                elif attempt < tries - 1:
                     time.sleep(_APPLE_MEM_RETRY_SLEEP)
                     continue
 
             # 没有“新出现”的 TTML（可能是预加载/回放/首次启动），对全量候选做校验
-            res = pick_candidate(scan)
-            if res:
-                return res
-            if attempt < tries - 1 and not scan:
-                time.sleep(_APPLE_MEM_RETRY_SLEEP)
-                continue
-            if attempt < tries - 1 and changed_song:
+            matches = _duration_matches(scan, duration_s)
+            if matches:
+                if rb:
+                    res = _pick_verified_apple_candidate(matches, rb, verbose=True)
+                    if res:
+                        return res
+                elif pending is None:
+                    pending = matches
+                    logging.info("AppleMusic 内存 TTML 有 %d 份时长接近但无本地参照，暂存待后置校验", len(matches))
+            if attempt < tries - 1 and (changed_song or not scan):
                 # 当前歌的 TTML 可能还在从 Apple 服务器加载；继续等下一轮
                 time.sleep(_APPLE_MEM_RETRY_SLEEP)
                 continue
             return None
         return None
     finally:
-        _APPLE_MEM_PREV["key"] = key
-        _APPLE_MEM_PREV["hashes"] = last_hashes
-
-
-def _parse_apple_candidate(c: dict):
-    lines = _ttml_lines_from_text(c.get("raw") or "")
-    if not lines:
-        return None
-    return _make_apple_result(lines, c)
+        with _APPLE_MEM_LOCK:
+            _APPLE_MEM_PREV["key"] = key
+            _APPLE_MEM_PREV["hashes"] = last_hashes
+            if pending:
+                _APPLE_PENDING[key] = pending
+                # 只留最近 4 首的暂存，防止长时间运行累积
+                while len(_APPLE_PENDING) > 4:
+                    _APPLE_PENDING.pop(next(iter(_APPLE_PENDING)))
+            else:
+                _APPLE_PENDING.pop(key, None)
 
 
 def _make_apple_result(lines: list, c: dict):
@@ -750,8 +782,10 @@ def _is_qq_credit(text: str) -> bool:
 # QQ QRC 的合唱标注：单独成行的「男：」「女：」「合：」，以及行首的「男：歌词」
 _QQ_ROLE_ONLY_RE = re.compile(r"^(男声|女声|男歌手|女歌手|男生|女生|男|女|合|合唱)\s*[:：]?$")
 _QQ_ROLE_PREFIX_RE = re.compile(r"^(男声|女声|男歌手|女歌手|男生|女生|男|女|合|合唱)\s*[:：]\s*(.+)$")
-# 不少 QRC 还会把歌手名单独做一行（「周杰伦：」「阿信：」），或写在歌词前（「周杰伦：歌词」）
-_QQ_NAME_LABEL_ONLY_RE = re.compile(r"^[^\s:：，。！？、,.!?;；]{1,16}\s*[:：]$")
+# 不少 QRC 还会把歌手名单独做一行（「周杰伦：」「阿信：」），或写在歌词前（「周杰伦：歌词」）。
+# 注意：只有冒号前缀确实命中当前歌手 token 时才剥离/丢弃，否则「我对你说：我爱你」这类
+# 正常歌词会被切掉前半句（任意 ≤16 字前缀泛匹配是旧版的 bug）。
+_QQ_NAME_LABEL_ONLY_RE = re.compile(r"^([^\s:：，。！？、,.!?;；]{1,16})\s*[:：]$")
 _QQ_NAME_LABEL_PREFIX_RE = re.compile(r"^([^\s:：，。！？、,.!?;；]{1,16})\s*[:：]\s*(.+)$")
 
 
@@ -920,7 +954,7 @@ def _qq_play_lyric(mid: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _qq_word_lines(data: dict, title: str = ""):
+def _qq_word_lines(data: dict, title: str = "", artist: str = ""):
     """把 musicu 返回的加密 QRC 解成逐字歌词行；失败返回 None。"""
     lyric = str(data.get("lyric") or "")
     if not lyric:
@@ -957,6 +991,15 @@ def _qq_word_lines(data: dict, title: str = ""):
             tr_map = {}
     tr_keys = sorted(tr_map)
 
+    # 歌手名标注只认当前歌手 token：前缀与 token 互为子串且都 ≥2 字才算命中
+    name_tokens = _artist_tokens(artist) if artist else []
+
+    def _is_singer_label(prefix: str) -> bool:
+        n = _norm_s(prefix)
+        if len(n) < 2 or not name_tokens:
+            return False
+        return any(len(t) >= 2 and (n == t or n in t or t in n) for t in name_tokens)
+
     lines = []
     pending_role = ""
     for line_start, line_end, words, is_bg in parsed:
@@ -984,8 +1027,10 @@ def _qq_word_lines(data: dict, title: str = ""):
         if rm and not is_bg:
             pending_role = _role_code(rm.group(1))
             continue
-        # 「周杰伦：」「阿信：」这类歌手名标注行不是歌词，跳过（否则前奏/间奏会被它占住）
-        if _QQ_NAME_LABEL_ONLY_RE.match(stripped_text):
+        # 「周杰伦：」「阿信：」这类歌手名标注行不是歌词，跳过（否则前奏/间奏会被它占住）；
+        # 前缀必须命中当前歌手，避免把「致青春：」这类正常短歌词整行丢掉
+        lm = _QQ_NAME_LABEL_ONLY_RE.match(stripped_text)
+        if lm and _is_singer_label(lm.group(1)):
             continue
         role = pending_role
         pending_role = ""
@@ -1000,7 +1045,7 @@ def _qq_word_lines(data: dict, title: str = ""):
             text = "".join(w[2] for w in clean_words)
         else:
             nm = _QQ_NAME_LABEL_PREFIX_RE.match(text.lstrip())
-            if nm and not is_bg:
+            if nm and not is_bg and _is_singer_label(nm.group(1)):
                 lead_ws = len(text) - len(text.lstrip())
                 lyric_tail = nm.group(2).lstrip()
                 start2 = text.find(lyric_tail, lead_ws + len(nm.group(1)) + 1)
@@ -1055,7 +1100,7 @@ def _search_qq(title: str, artist: str, duration_s: float | None, album: str = "
         data = _qq_play_lyric(mid)
     except Exception:
         data = {}
-    lines = _qq_word_lines(data, title) if data else None
+    lines = _qq_word_lines(data, title, artist) if data else None
     if lines:
         return {"source": "QQ音乐QRC", "kind": "word", "lines": lines}
     # 这首歌没有逐字 QRC 时，退而用 QQ 的普通 LRC
@@ -1068,11 +1113,13 @@ def _search_qq(title: str, artist: str, duration_s: float | None, album: str = "
     return {"source": "QQ音乐", "kind": "line", "lyric": lrc, "trans": trans}
 
 
-def fetch_lyrics(title: str, artist: str, duration_ms: float = 0, album: str = ""):
+def fetch_lyrics(title: str, artist: str, duration_ms: float = 0, album: str = "",
+                 should_continue=None):
     """返回 {"v", "source", "lines": [{"t","e","text","tr","w",...}, ...]}；确无歌词返回 None；网络异常抛出。
 
     w（逐字时间轴）为 [[word_start_ms, word_end_ms, 文本], ...] 或 None（逐行 LRC 源）。
     行里可能带 bg=True（背景和声）与 agent/role（演唱人），用于合唱时同时显示两行。
+    should_continue：可选回调，每个源尝试前检查（代际过期时提前中止，避免快速切歌累积抓网线程）。
     """
     artist_disp = clean_artist(artist)
     dur_s = (duration_ms / 1000.0) if duration_ms else None
@@ -1082,8 +1129,13 @@ def fetch_lyrics(title: str, artist: str, duration_ms: float = 0, album: str = "
     # 优先 Apple Music 官方 TTML（直接读 AppleMusic.exe 已加载的内存歌词）：逐字最准、合唱重叠与
     # 背景和声都在，且覆盖 AMLL 没收录的歌；再回退 AMLL 镜像 → QQ QRC → QQ LRC → LRCLIB → 网易云
     for fn in (_search_apple_mem, _search_amll, _search_qq, _search_lrclib, _search_netease):
+        if should_continue is not None and not should_continue():
+            return None
         try:
-            r = fn(title, artist_disp, dur_s, album)
+            if fn is _search_apple_mem:
+                r = fn(title, artist_disp, dur_s, album, should_continue=should_continue)
+            else:
+                r = fn(title, artist_disp, dur_s, album)
             responded = True
             if r:
                 res = r
@@ -1096,6 +1148,12 @@ def fetch_lyrics(title: str, artist: str, duration_ms: float = 0, album: str = "
         return None
 
     if res.get("kind") == "word":
+        # 官方源无本地参照时暂存过候选：现在回退源歌词到手，做一次后置校验，
+        # 校验通过就升级为官方 TTML（逐字最准、时间轴与播放音频同源）
+        if res["source"] != "Apple Music 官方TTML":
+            official = _verify_pending_apple(title, artist_disp, res["lines"])
+            if official:
+                res = official
         return {"v": CACHE_VERSION, "source": res["source"], "lines": res["lines"]}
 
     lines = parse_lrc(res["lyric"])
@@ -1108,13 +1166,28 @@ def fetch_lyrics(title: str, artist: str, duration_ms: float = 0, album: str = "
         s = _to_simplified(s)
         tr = _to_simplified(tr) if tr else ""
         out.append({"t": int(t), "e": 0, "text": s, "tr": tr, "w": None})
+    official = _verify_pending_apple(title, artist_disp, out)
+    if official:
+        return {"v": CACHE_VERSION, "source": official["source"], "lines": official["lines"]}
     return {"v": CACHE_VERSION, "source": res["source"], "lines": out}
 
 
 # ---------------------------------------------------------------- 缓存
 
+_CACHE_IO_LOCK = threading.Lock()
+
+
+def _key_norm(s: str) -> str:
+    """缓存/偏移 key 归一化：保留括号里的版本信息（Live/feat/remix 不同版本不撞 key），
+    只统一繁简、大小写、异体字与空白。搜索比较仍用 _norm（去括号）。"""
+    s = _to_simplified(s or "").lower()
+    for a, b in _VARIANT_FIXES.items():
+        s = s.replace(a, b)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def cache_key(title: str, artist: str) -> str:
-    raw = _norm(title) + "|" + _norm(clean_artist(artist))
+    raw = _key_norm(title) + "|" + _key_norm(clean_artist(artist))
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
@@ -1136,21 +1209,34 @@ def load_cache(title: str, artist: str):
 
 
 def save_cache(title: str, artist: str, data: dict) -> None:
+    tmp = None
     try:
         # 不缓存「暂无歌词」：网络抖动或匹配失败一次后，换源/修好后不该永远读旧失败结果
         if not isinstance(data, dict) or data.get("not_found") or data.get("error") or not data.get("lines"):
             return
         config.ensure_dirs()
         p = cache_path(title, artist)
-        p.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+        # 原子替换：先写同目录临时文件再 os.replace，并发读不会看到半个 JSON
+        tmp = p.with_name(p.name + f".tmp{threading.get_ident()}")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+        with _CACHE_IO_LOCK:
+            os.replace(tmp, p)
+        tmp = None
     except Exception:
         pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
 
 
 def delete_cache(title: str, artist: str) -> None:
     try:
         p = cache_path(title, artist)
-        if p.exists():
-            p.unlink()
+        with _CACHE_IO_LOCK:
+            if p.exists():
+                p.unlink()
     except Exception:
         pass

@@ -75,12 +75,6 @@ def _plain_text(el, skip_roles=("x-bg", "x-translation", "x-roman")) -> str:
     return "".join(out)
 
 
-def _append_tail(text: str, tail: str) -> str:
-    if tail and not text.strip() and not tail.strip():
-        return text + tail
-    return text + (tail or "")
-
-
 def _collect_timed_words(el, words: list):
     """把普通 <span> 子节点收集成 [[ws_ms, we_ms, text], ...]。"""
     b = parse_time_ms(_attr(el, "begin"))

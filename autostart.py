@@ -17,10 +17,11 @@ def _command() -> str:
 
 
 def is_enabled() -> bool:
+    """已启用且 Run 里的命令仍指向当前 exe/脚本才算 True（exe 被移动后旧值视为未启用）。"""
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ) as k:
-            winreg.QueryValueEx(k, VALUE_NAME)
-            return True
+            val, _ = winreg.QueryValueEx(k, VALUE_NAME)
+            return str(val).strip().lower() == _command().strip().lower()
     except FileNotFoundError:
         return False
     except Exception:

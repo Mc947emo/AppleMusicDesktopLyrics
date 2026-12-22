@@ -19,8 +19,9 @@
     - 拖动/切歌：样本位置跳变，直接跟随样本；
     - 超过 1.8 秒没有新样本、进程退出、无权限等情况：get_position_ms() 返回 None，调用方回退到 SMTC 时钟；
     - AMPLibraryAgent 重启后自动重新寻找 PID 并挂接；
-    - 退出时恢复原函数入口字节并释放共享块；若上次异常退出遗留了已挂好的 hook（带 MAGIC），
-      则直接复用旧 hook，不改动目标进程。
+    - 退出时恢复原函数入口字节（写后读回校验）；共享块故意不释放（8KB，目标进程退出时回收）：
+      恢复入口的瞬间可能有目标线程正在跳板里执行，立即释放会让它访问已释放内存而崩溃。
+      若上次异常退出遗留了已挂好的 hook（带 MAGIC），则直接复用旧 hook，不改动目标进程。
 """
 import ctypes
 import logging
@@ -215,11 +216,13 @@ def _find_export_rva(h, mod_base, func_name):
     raise _AttachError("找不到导出函数 %s" % func_name)
 
 
-def _alloc_near(h, target_addr, size):
+def _alloc_near(h, target_addr, size, stop_evt=None):
     """在目标函数 ±2GB 内找一块空闲内存（RIP 相对指令重定位后仍可达）。"""
     k32.VirtualAllocEx.restype = c_void_p
     base0 = target_addr & ~0xFFFF
     for k in range(1, 6000):
+        if stop_evt is not None and stop_evt.is_set():
+            return None
         for sgn in (1, -1):
             cand = base0 + sgn * k * 0x10000
             if cand <= 0x10000:
@@ -297,12 +300,6 @@ class InternalClock:
         self._pos_s = 0.0
         self._qpc = 0
         self._seq = 0
-        self._frozen = False
-        self._prev_qpc = 0
-        self._prev_pos_s = 0.0
-        self._burst_qpc = 0
-        self._burst_pos_s = 0.0
-        self._tb_ptr = 0
         self._seen = 0
         self._smtc_status = ""
         # 连接状态
@@ -328,8 +325,13 @@ class InternalClock:
     def stop(self):
         self._stop_evt.set()
         if self._thread:
-            self._thread.join(timeout=1.5)
-        self._cleanup(detach_target=True)
+            self._thread.join(timeout=3.0)
+            if self._thread.is_alive():
+                # 清理只由后台线程在 _run 的 finally 里做（单一所有者）：
+                # 这里若抢先关句柄/清字段，会和仍在挂接中的后台线程互相踩。
+                logging.warning("内部时钟线程未在 3 秒内退出，交由其自行清理")
+        else:
+            self._cleanup(detach_target=True)
 
     def status_text(self) -> str:
         with self._lock:
@@ -373,25 +375,29 @@ class InternalClock:
             (logging.warning if warn else logging.info)("内部时钟: %s", text)
 
     def _run(self):
-        while not self._stop_evt.is_set():
-            if self._h is None:
-                now = time.monotonic()
-                if now - self._last_attach_try >= REATTACH_EVERY:
-                    self._last_attach_try = now
-                    self._try_attach()
-                self._stop_evt.wait(0.15)
-                continue
-            # 已连接：轮询共享数据块
-            raw = _rpm(self._h, self._data_va, 0x40)
-            if raw is None:
-                self._handle_detached()
-                continue
-            seq, q, val, ts, flags, epoch, tb, magic = struct.unpack_from("<QQqQQqQI", raw, 0)
-            if seq != self._seq:
-                self._on_sample(seq, q, val, ts, flags, tb)
-            self._stop_evt.wait(POLL_INTERVAL)
+        try:
+            while not self._stop_evt.is_set():
+                if self._h is None:
+                    now = time.monotonic()
+                    if now - self._last_attach_try >= REATTACH_EVERY:
+                        self._last_attach_try = now
+                        self._try_attach()
+                    self._stop_evt.wait(0.15)
+                    continue
+                # 已连接：轮询共享数据块
+                raw = _rpm(self._h, self._data_va, 0x40)
+                if raw is None:
+                    self._handle_detached()
+                    continue
+                seq, q, val, ts, flags, epoch, tb, magic = struct.unpack_from("<QQqQQqQI", raw, 0)
+                if seq != self._seq:
+                    self._on_sample(seq, q, val, ts, flags)
+                self._stop_evt.wait(POLL_INTERVAL)
+        finally:
+            # 单一所有者清理：无论正常停止还是异常退出，都由本线程恢复入口/关句柄
+            self._cleanup(detach_target=True)
 
-    def _on_sample(self, seq, q, val, ts, flags, tb):
+    def _on_sample(self, seq, q, val, ts, flags):
         if ts == 0 or (flags & 1) == 0:      # kCMTimeFlags_Valid
             return
         pos_s = val / float(ts)
@@ -405,23 +411,17 @@ class InternalClock:
             self._seq = seq
             self._qpc = q
             self._pos_s = pos_s
-            self._tb_ptr = tb
-            self._prev_qpc = q
-            self._prev_pos_s = pos_s
 
     def _handle_detached(self):
-        pid = self._pid
         self._cleanup(detach_target=False)
         self._set_state("目标进程已退出或连接丢失（等待重新连接）", log=True, warn=True)
         # 重置样本，避免用到旧时钟
         with self._lock:
             self._has_sample = False
-            self._frozen = False
             self._seq = 0
             self._seen = 0
         self._last_attach_try = 0.0
         self._last_err = ""
-        _ = pid
 
     def _try_attach(self):
         pid = find_process_pid(PROC_NAME)
@@ -443,123 +443,165 @@ class InternalClock:
         h = k32.OpenProcess(_PROCESS_RIGHTS, False, pid)
         if not h:
             raise _AttachError("OpenProcess 失败 err=%d（权限不足）" % ctypes.get_last_error())
-        mods = _module_bases(h)
-        cm_base = mods.get(MODULE_NAME)
-        k32_base = mods.get("kernel32.dll")
-        if not cm_base:
-            k32.CloseHandle(h)
-            raise _AttachError("目标进程未加载 CoreMedia.dll")
-        if not k32_base:
-            k32.CloseHandle(h)
-            raise _AttachError("找不到 kernel32.dll")
-        exp_rva = _find_export_rva(h, cm_base, EXPORT_NAME)
-        target = cm_base + exp_rva
-        code = _rpm(h, target, 32)
-        if not code:
-            k32.CloseHandle(h)
-            raise _AttachError("目标函数内存不可读")
-
-        # 情况 A：上次遗留的 hook（入口已是我们写的绝对跳转）
-        if code[:6] == b"\xFF\x25\x00\x00\x00\x00":
-            blk = struct.unpack_from("<Q", code, 6)[0]
-            data_va = blk + DATA_OFF
-            d = _rpm(h, data_va, 0x40)
-            if d and struct.unpack_from("<I", d, MAGIC_OFF)[0] == MAGIC:
-                self._h = h
-                self._pid = pid
-                self._blk = blk
-                self._data_va = data_va
-                self._orig_prefix = None
-                self._we_installed = False
-                self._has_sample = False
-                self._frozen = False
-                self._seen = 0
-                initial = struct.unpack_from("<Q", d, 0)[0]
-                self._seq = initial   # 跳过历史样本
-                self._set_state("已连接 pid=%d（复用已有挂接，共享块 0x%X）" % (pid, blk), log=True)
-                return
-            k32.CloseHandle(h)
-            raise _AttachError("入口已被其他程序修改")
-
-        # 情况 B：全新的挂接
-        self_qpc_va = ctypes.cast(k32.QueryPerformanceCounter, c_void_p).value
-        hm = ctypes.WinDLL("kernel32").GetModuleHandleW
-        hm.restype = c_void_p
-        hm.argtypes = [wintypes.LPCWSTR]
-        self_k32 = hm("kernel32.dll")
-        qpc_rva = self_qpc_va - self_k32
-        tqpc = k32_base + qpc_rva
-
-        stolen_len, fixups = _analyze_prologue(code, target)
-        if fixups:
-            # 只支持“指令末尾 4 字节 disp32”的 RIP 相对形式（已知版本正是 movsd xmm1,[rip+disp32]）
-            pass
-        blk = _alloc_near(h, target, BLOCK_SIZE)
-        if not blk:
-            k32.CloseHandle(h)
-            raise _AttachError("目标进程内找不到可用的近地址内存")
-        hook_va = blk
-        tramp_va = blk + TRAMP_OFF
-        data_va = blk + DATA_OFF
+        handed_over = False   # self._h 接管之前，任何异常都必须在这里关掉句柄（防泄漏）
         try:
-            # 跳板：重定位 stolen 字节 + 绝对跳回
-            stolen_adj = bytearray(code[:stolen_len])
-            for disp_off, insn_len, insn_va in fixups:
-                orig_disp = struct.unpack_from("<i", stolen_adj, disp_off)[0]
-                # 修正：disp_new = disp_old + (insn_va − trampoline_insn_va)
-                insn_off_in_stolen = insn_va - target
-                new_disp = orig_disp + insn_va - (tramp_va + insn_off_in_stolen)
-                if not (-2147483648 <= new_disp <= 2147483647):
-                    raise _AttachError("跳板重定位超出 ±2GB")
-                struct.pack_into("<i", stolen_adj, disp_off, new_disp)
-            back = b"\xFF\x25\x00\x00\x00\x00" + struct.pack("<Q", target + stolen_len)
-            tramp = bytes(stolen_adj) + back
-            # hook 模板
-            hook = bytearray(HOOK_TEMPLATE)
-            struct.pack_into("<Q", hook, TPL_TRAMP_OFF, tramp_va)
-            struct.pack_into("<Q", hook, TPL_QPC_OFF, tqpc)
-            struct.pack_into("<Q", hook, TPL_DATA_OFF, data_va)
-            # 写目标进程内存
-            _wpm(h, tramp_va, tramp)
-            _wpm(h, hook_va, bytes(hook))
-            init_data = bytearray(0x40)
-            struct.pack_into("<I", init_data, MAGIC_OFF, MAGIC)
-            _wpm(h, data_va, bytes(init_data))
-            # 改入口：绝对跳转 jmp qword ptr [rip+0] -> hook_va
-            patch = b"\xFF\x25\x00\x00\x00\x00" + struct.pack("<Q", hook_va)
+            mods = _module_bases(h)
+            cm_base = mods.get(MODULE_NAME)
+            k32_base = mods.get("kernel32.dll")
+            if not cm_base:
+                raise _AttachError("目标进程未加载 CoreMedia.dll")
+            if not k32_base:
+                raise _AttachError("找不到 kernel32.dll")
+            exp_rva = _find_export_rva(h, cm_base, EXPORT_NAME)
+            target = cm_base + exp_rva
+            code = _rpm(h, target, 32)
+            if not code:
+                raise _AttachError("目标函数内存不可读")
+
+            # 情况 A：上次遗留的 hook（入口已是我们写的绝对跳转）
+            if code[:6] == b"\xFF\x25\x00\x00\x00\x00":
+                blk = struct.unpack_from("<Q", code, 6)[0]
+                data_va = blk + DATA_OFF
+                d = _rpm(h, data_va, 0x40)
+                if d and struct.unpack_from("<I", d, MAGIC_OFF)[0] == MAGIC:
+                    self._h = h
+                    handed_over = True
+                    self._pid = pid
+                    self._blk = blk
+                    self._data_va = data_va
+                    self._orig_prefix = None
+                    self._we_installed = False
+                    self._has_sample = False
+                    self._seen = 0
+                    initial = struct.unpack_from("<Q", d, 0)[0]
+                    self._seq = initial   # 跳过历史样本
+                    self._set_state("已连接 pid=%d（复用已有挂接，共享块 0x%X）" % (pid, blk), log=True)
+                    return
+                raise _AttachError("入口已被其他程序修改")
+
+            # 情况 B：全新的挂接
+            self_qpc_va = ctypes.cast(k32.QueryPerformanceCounter, c_void_p).value
+            hm = ctypes.WinDLL("kernel32").GetModuleHandleW
+            hm.restype = c_void_p
+            hm.argtypes = [wintypes.LPCWSTR]
+            self_k32 = hm("kernel32.dll")
+            qpc_rva = self_qpc_va - self_k32
+            tqpc = k32_base + qpc_rva
+
+            stolen_len, fixups = _analyze_prologue(code, target)
+            blk = _alloc_near(h, target, BLOCK_SIZE, stop_evt=self._stop_evt)
+            if not blk:
+                raise _AttachError("目标进程内找不到可用的近地址内存")
+            if self._stop_evt.is_set():
+                # 退出中：入口还没改，释放刚分配的空块是安全的
+                k32.VirtualFreeEx(h, c_void_p(blk), 0, 0x8000)
+                raise _AttachError("停止中，放弃挂接")
+            hook_va = blk
+            tramp_va = blk + TRAMP_OFF
+            data_va = blk + DATA_OFF
+            patched = False   # 入口字节是否已被改写（决定失败回滚策略）
+            try:
+                # 跳板：重定位 stolen 字节 + 绝对跳回
+                stolen_adj = bytearray(code[:stolen_len])
+                for disp_off, insn_len, insn_va in fixups:
+                    orig_disp = struct.unpack_from("<i", stolen_adj, disp_off)[0]
+                    # 修正：disp_new = disp_old + (insn_va − trampoline_insn_va)
+                    insn_off_in_stolen = insn_va - target
+                    new_disp = orig_disp + insn_va - (tramp_va + insn_off_in_stolen)
+                    if not (-2147483648 <= new_disp <= 2147483647):
+                        raise _AttachError("跳板重定位超出 ±2GB")
+                    struct.pack_into("<i", stolen_adj, disp_off, new_disp)
+                back = b"\xFF\x25\x00\x00\x00\x00" + struct.pack("<Q", target + stolen_len)
+                tramp = bytes(stolen_adj) + back
+                # hook 模板
+                hook = bytearray(HOOK_TEMPLATE)
+                struct.pack_into("<Q", hook, TPL_TRAMP_OFF, tramp_va)
+                struct.pack_into("<Q", hook, TPL_QPC_OFF, tqpc)
+                struct.pack_into("<Q", hook, TPL_DATA_OFF, data_va)
+                # 写目标进程内存
+                _wpm(h, tramp_va, tramp)
+                _wpm(h, hook_va, bytes(hook))
+                init_data = bytearray(0x40)
+                struct.pack_into("<I", init_data, MAGIC_OFF, MAGIC)
+                _wpm(h, data_va, bytes(init_data))
+                # 改入口：绝对跳转 jmp qword ptr [rip+0] -> hook_va
+                patch = b"\xFF\x25\x00\x00\x00\x00" + struct.pack("<Q", hook_va)
+                page = target & ~0xFFF
+                old_prot = wintypes.DWORD(0)
+                if not k32.VirtualProtectEx(h, c_void_p(page), 0x2000, 0x40, ctypes.byref(old_prot)):
+                    raise _AttachError("VirtualProtectEx 失败 err=%d" % ctypes.get_last_error())
+                try:
+                    _wpm(h, target, patch)
+                    patched = True
+                    k32.FlushInstructionCache(h, c_void_p(target), len(patch))
+                finally:
+                    tmp = wintypes.DWORD(0)
+                    k32.VirtualProtectEx(h, c_void_p(page), 0x2000, old_prot.value, ctypes.byref(tmp))
+                self._orig_prefix = code[:stolen_len]
+            except Exception:
+                if patched:
+                    # 入口已改写：先尽力恢复原字节；无论恢复与否都不释放共享块
+                    # （可能有目标线程正在跳板里执行，释放即崩溃；8KB 留给进程退出回收）
+                    self._restore_entry(h, target, code[:stolen_len])
+                else:
+                    # 入口从未改写，共享块无人引用，释放是安全的
+                    try:
+                        k32.VirtualFreeEx(h, c_void_p(blk), 0, 0x8000)
+                    except Exception:
+                        pass
+                raise
+
+            self._h = h
+            handed_over = True
+            self._pid = pid
+            self._blk = blk
+            self._data_va = data_va
+            self._we_installed = True
+            self._has_sample = False
+            self._seq = 0
+            self._seen = 0
+            self._set_state("已连接 pid=%d（%s RVA=0x%X，共享块 0x%X）" % (pid, EXPORT_NAME, exp_rva, blk), log=True)
+        except Exception:
+            if not handed_over:
+                try:
+                    k32.CloseHandle(h)
+                except Exception:
+                    pass
+            raise
+
+    @staticmethod
+    def _restore_entry(h, target, prefix) -> bool:
+        """把目标函数入口恢复为原字节，写后读回校验；返回是否确认恢复成功。"""
+        try:
             page = target & ~0xFFF
             old_prot = wintypes.DWORD(0)
             if not k32.VirtualProtectEx(h, c_void_p(page), 0x2000, 0x40, ctypes.byref(old_prot)):
-                raise _AttachError("VirtualProtectEx 失败 err=%d" % ctypes.get_last_error())
+                logging.warning("恢复入口：VirtualProtectEx 失败 err=%d", ctypes.get_last_error())
+                return False
             try:
-                _wpm(h, target, patch)
-                k32.FlushInstructionCache(h, c_void_p(target), len(patch))
+                _wpm(h, target, prefix)
+                k32.FlushInstructionCache(h, c_void_p(target), len(prefix))
             finally:
                 tmp = wintypes.DWORD(0)
                 k32.VirtualProtectEx(h, c_void_p(page), 0x2000, old_prot.value, ctypes.byref(tmp))
-            self._orig_prefix = code[:stolen_len]
-        except Exception:
-            try:
-                k32.VirtualFreeEx(h, c_void_p(blk), 0, 0x8000)
-            except Exception:
-                pass
-            k32.CloseHandle(h)
-            raise
-
-        self._h = h
-        self._pid = pid
-        self._blk = blk
-        self._data_va = data_va
-        self._we_installed = True
-        self._has_sample = False
-        self._seq = 0
-        self._frozen = False
-        self._seen = 0
-        self._set_state("已连接 pid=%d（%s RVA=0x%X，共享块 0x%X）" % (pid, EXPORT_NAME, exp_rva, blk), log=True)
+            back = _rpm(h, target, len(prefix))
+            if back == prefix:
+                return True
+            logging.warning("恢复入口：读回校验不一致，保留共享块不释放")
+            return False
+        except Exception as e:
+            logging.warning("恢复入口失败（保留共享块，hook 仍可被下次启动复用）: %r", e)
+            return False
 
     def _cleanup(self, detach_target: bool = True):
-        """关闭句柄；detach_target=True 时把目标函数入口恢复原字节并释放共享块。"""
-        h, pid, blk, target_restore, prefix = self._h, self._pid, self._blk, None, self._orig_prefix
+        """关闭句柄；detach_target=True 时把目标函数入口恢复原字节。
+
+        共享块故意不释放：恢复入口的瞬间可能有目标线程正在跳板里执行，
+        立即 VirtualFreeEx 会让它访问已释放内存导致 Apple Music 崩溃。
+        8KB 由目标进程退出时回收；正常退出后该块成为孤儿（不再复用），
+        只有异常退出遗留的已挂接 hook（入口仍指向块）才会在下次启动被复用。
+        """
+        h, pid, blk, prefix = self._h, self._pid, self._blk, self._orig_prefix
         we = self._we_installed
         self._h = None
         self._pid = None
@@ -572,25 +614,18 @@ class InternalClock:
         try:
             if detach_target and we and prefix and pid and blk:
                 # 重新算 target：CoreMedia base + 导出 RVA
-                mods = _module_bases(h)
-                cm_base = mods.get(MODULE_NAME)
-                if cm_base:
-                    try:
+                try:
+                    mods = _module_bases(h)
+                    cm_base = mods.get(MODULE_NAME)
+                    if cm_base:
                         exp_rva = _find_export_rva(h, cm_base, EXPORT_NAME)
                         target = cm_base + exp_rva
-                        page = target & ~0xFFF
-                        old_prot = wintypes.DWORD(0)
-                        if k32.VirtualProtectEx(h, c_void_p(page), 0x2000, 0x40, ctypes.byref(old_prot)):
-                            _wpm(h, target, prefix)
-                            k32.FlushInstructionCache(h, c_void_p(target), len(prefix))
-                            tmp = wintypes.DWORD(0)
-                            k32.VirtualProtectEx(h, c_void_p(page), 0x2000, old_prot.value, ctypes.byref(tmp))
-                    except Exception:
-                        pass
-                try:
-                    k32.VirtualFreeEx(h, c_void_p(blk), 0, 0x8000)
-                except Exception:
-                    pass
+                        if self._restore_entry(h, target, prefix):
+                            logging.info("内部时钟：入口已恢复，共享块 0x%X 保留（进程退出时回收）", blk)
+                    else:
+                        logging.warning("内部时钟：找不到 CoreMedia 模块，入口未恢复（共享块保留）")
+                except Exception as e:
+                    logging.warning("内部时钟：恢复入口异常（共享块保留，hook 可复用）: %r", e)
         finally:
             try:
                 k32.CloseHandle(h)
