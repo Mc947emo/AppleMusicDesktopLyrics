@@ -693,9 +693,11 @@ def _search_apple_mem(title: str, artist: str, duration_s: float | None, album: 
 
     last_hashes = set()
     pending = None
+    aborted = False
     try:
         for attempt in range(tries):
             if should_continue is not None and not should_continue():
+                aborted = True
                 return None
             scan = amlyrics.scan_ttml()
             if scan is None:
@@ -738,13 +740,16 @@ def _search_apple_mem(title: str, artist: str, duration_s: float | None, album: 
         with _APPLE_MEM_LOCK:
             _APPLE_MEM_PREV["key"] = key
             _APPLE_MEM_PREV["hashes"] = last_hashes
-            if pending:
-                _APPLE_PENDING[key] = pending
-                # 只留最近 4 首的暂存，防止长时间运行累积
-                while len(_APPLE_PENDING) > 4:
-                    _APPLE_PENDING.pop(next(iter(_APPLE_PENDING)))
-            else:
-                _APPLE_PENDING.pop(key, None)
+            # 因代际取消而中止时不动 pending：同 key 的新代际可能刚写入候选，
+            # 旧代际无权清掉/覆盖（PREV 只影响新鲜度启发式，照旧更新）
+            if not aborted:
+                if pending:
+                    _APPLE_PENDING[key] = pending
+                    # 只留最近 4 首的暂存，防止长时间运行累积
+                    while len(_APPLE_PENDING) > 4:
+                        _APPLE_PENDING.pop(next(iter(_APPLE_PENDING)))
+                else:
+                    _APPLE_PENDING.pop(key, None)
 
 
 def _make_apple_result(lines: list, c: dict):
