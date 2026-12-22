@@ -741,8 +741,10 @@ def _search_apple_mem(title: str, artist: str, duration_s: float | None, album: 
             _APPLE_MEM_PREV["key"] = key
             _APPLE_MEM_PREV["hashes"] = last_hashes
             # 因代际取消而中止时不动 pending：同 key 的新代际可能刚写入候选，
-            # 旧代际无权清掉/覆盖（PREV 只影响新鲜度启发式，照旧更新）
-            if not aborted:
+            # 旧代际无权清掉/覆盖（PREV 只影响新鲜度启发式，照旧更新）。
+            # 再确认一次代际：scan 期间被取消的提前返回口（scan=None/校验命中）也不动 pending。
+            still_current = should_continue is None or should_continue()
+            if not aborted and still_current:
                 if pending:
                     _APPLE_PENDING[key] = pending
                     # 只留最近 4 首的暂存，防止长时间运行累积

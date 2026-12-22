@@ -5,6 +5,7 @@ import ctypes
 import logging
 import math
 import time
+import unicodedata
 
 from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QEvent, Signal
 from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QPainter,
@@ -63,6 +64,24 @@ WORD_SUNG_LIFT = 0.05      # 已唱字常驻轻微上提 = 字号 × 该比例
 WORD_BOUNCE_FALL_MS = WORD_BOUNCE_MS * (1.0 - WORD_BOUNCE_HOLD)   # 回落段约 190ms
 WORD_LONG_HOLD_MIN_MS = WORD_BOUNCE_MS * WORD_BOUNCE_HOLD         # 短字顶点保持下限 310ms
 MAX_WORD_HOLD_MS = 6000.0  # 脏时间戳保护：单字峰值保持上限（正常长音远小于此）
+# 词间距：弹跳放大以槽中心为锚点、槽宽=advance×缩放，字形不越槽故不会压邻字；
+# 词与词之间另留小间距（Apple 面板词间亦有空隙），相邻已有空白时不叠加。
+WORD_GAP_RATIO = 0.16      # 词与词之间的间距 = 字号 × 该比例
+# 内部时钟交叉校验：与 SMTC 估算偏差超过 DIVERGE 判为锁错时间基（回退 SMTC），
+# 偏差收敛到 RECONVERGE 以内再恢复内部时钟。SMTC 轮询约 1s，阈值留足余量。
+CLOCK_DIVERGE_MS = 3000.0
+CLOCK_RECONVERGE_MS = 1200.0
+CLOCK_SMTC_FRESH_S = 2.0     # SMTC 原始时间轴超过此时长未刷新则暂停交叉校验（纯外推不可当真值）
+CLOCK_BAD_CONFIRM_S = 0.4    # 偏差超阈值需持续此时长才判 distrust（防 seek/切歌单帧误判）
+CLOCK_GOOD_CONFIRM_S = 0.8   # 收敛需持续此时长才恢复内部时钟
+CLOCK_GOOD_DRIFT_MS = 400.0  # 收敛窗口内偏差漂移上限（静止错钟被真值穿过时偏差会持续变化）
+# CJK 显式区间（含日文假名/扩展A/兼容表意/扩展B+），用于判定是否按字弹跳
+_CJK_RANGES = ((0x3040, 0x30FF), (0x3400, 0x4DBF), (0x4E00, 0x9FFF),
+               (0xF900, 0xFAFF), (0x20000, 0x2FFFF))
+
+
+def _is_cjk_cp(cp: int) -> bool:
+    return any(a <= cp <= b for a, b in _CJK_RANGES)
 # 间奏 ••• 呼吸脉冲：周期约 3.9 秒（按《明明就》前奏录屏实测的 4.5/8.5/12.4/16.3/19.9s 峰值对齐）
 INTERLUDE_PULSE_MS = 3900.0
 INTERLUDE_PULSE_PHASE_MS = 1310.0
@@ -96,6 +115,11 @@ class LyricsWindow(QWidget):
         self._anchor_t = time.monotonic()
         self._offset_ms = 0
         self._clock = None   # InternalClock；提供 get_position_ms()，None 时回退 SMTC 估计
+        self._clock_distrust = False  # 内部时钟与 SMTC 偏差过大时置位，回退 SMTC
+        self._smtc_raw_t = time.monotonic()  # SMTC 原始时间轴最近一次刷新的 monotonic 时刻
+        self._clk_bad_since = None   # 偏差超阈值的起始时刻（连续确认用）
+        self._clk_good_since = None  # 偏差收敛的起始时刻（连续确认用）
+        self._clk_good_dev0 = 0.0    # 收敛窗口起始偏差（防静止错钟被真值穿过时误恢复）
 
         self._mode = "idle"      # idle / loading / notfound / error / ready
         # 每行 dict：{t, e, text, tr, w, bg, agent, role}
@@ -658,6 +682,10 @@ class LyricsWindow(QWidget):
             self._duration_ms = float(st.get("duration_ms", 0.0) or 0.0)
             self._anchor_ms = float(st.get("position_ms", 0.0))
             self._anchor_t = float(st.get("ts", time.monotonic()))
+            self._smtc_raw_t = float(st.get("raw_change_ts", time.monotonic()))
+            # 切歌只清零连续确认计数，不强制清 distrust（内部若仍锁错应保持回退）
+            self._clk_bad_since = None
+            self._clk_good_since = None
             self._lines = []
             self._times = []
             self._has_overlap = False
@@ -680,6 +708,7 @@ class LyricsWindow(QWidget):
             self._duration_ms = dur
         self._anchor_ms = float(st.get("position_ms", 0.0))
         self._anchor_t = float(st.get("ts", time.monotonic()))
+        self._smtc_raw_t = float(st.get("raw_change_ts", self._smtc_raw_t))
         self.update()
 
     # ------------------------------------------------------------ 时间同步
@@ -688,17 +717,75 @@ class LyricsWindow(QWidget):
         """设置 Apple Music 内部时钟源（amclock.InternalClock）。"""
         self._clock = clock
 
+    def clock_trusted(self) -> bool:
+        """内部时钟当前是否被信任（供托盘菜单显示真实时钟模式）。"""
+        return not self._clock_distrust
+
     def _pos_ms(self) -> float:
+        now = time.monotonic()
+        # SMTC 估算（Apple Music 自报位置 + 轮询间隔内外推），作为交叉校验基准
+        smtc = self._anchor_ms
+        if self._status == "playing":
+            smtc += (now - self._anchor_t) * 1000.0
         pos = None
         if self._clock is not None:
             try:
                 pos = self._clock.get_position_ms()
             except Exception:
                 pos = None
+        if pos is not None:
+            # SMTC 原始时间轴长期未刷新时估算只是纯外推，不能当真值否决内部时钟；
+            # 保持当前信任状态（已判错则继续回退），不做翻转，并清空确认计时防过期基线。
+            fresh = (now - self._smtc_raw_t) <= CLOCK_SMTC_FRESH_S
+            if not fresh:
+                self._clk_bad_since = None
+                self._clk_good_since = None
+                if self._clock_distrust:
+                    pos = None
+            else:
+                dev = pos - smtc
+                if not self._clock_distrust:
+                    if abs(dev) > CLOCK_DIVERGE_MS:
+                        # 连续确认：单帧大偏差（seek/切歌瞬间）不立即翻转，
+                        # 可疑期间仍用内部时钟，避免回跳旧位置
+                        if self._clk_bad_since is None:
+                            self._clk_bad_since = now
+                        elif now - self._clk_bad_since >= CLOCK_BAD_CONFIRM_S:
+                            self._clock_distrust = True
+                            self._clk_good_since = None
+                            logging.warning("内部时钟与 SMTC 偏差 %.1fs 持续 %.1fs，判为锁错时间基，回退 SMTC",
+                                            abs(dev) / 1000.0, now - self._clk_bad_since)
+                            pos = None
+                    else:
+                        self._clk_bad_since = None
+                else:
+                    if abs(dev) <= CLOCK_RECONVERGE_MS:
+                        if self._clk_good_since is None:
+                            self._clk_good_since = now
+                            self._clk_good_dev0 = dev
+                        elif now - self._clk_good_since >= CLOCK_GOOD_CONFIRM_S:
+                            if abs(dev - self._clk_good_dev0) <= CLOCK_GOOD_DRIFT_MS:
+                                # 连续收敛且偏差不随播放漂移：防静止错钟被真值穿过时误恢复
+                                self._clock_distrust = False
+                                self._clk_bad_since = None
+                                self._clk_good_since = None
+                                logging.info("内部时钟与 SMTC 收敛，恢复内部时钟")
+                            else:
+                                # 漂移超阈：以当前偏差重新起窗，避免基线冻结导致永远无法恢复
+                                self._clk_good_since = now
+                                self._clk_good_dev0 = dev
+                                pos = None
+                        else:
+                            pos = None
+                    else:
+                        self._clk_good_since = None
+                        pos = None
+        else:
+            # 内部时钟暂时无样本：清空确认计时，恢复样本后重新起窗
+            self._clk_bad_since = None
+            self._clk_good_since = None
         if pos is None:
-            pos = self._anchor_ms
-            if self._status == "playing":
-                pos += (time.monotonic() - self._anchor_t) * 1000.0
+            pos = smtc
         pos += float(self._offset_ms)
         if pos < 0:
             pos = 0.0
@@ -737,6 +824,36 @@ class LyricsWindow(QWidget):
             fm = QFontMetricsF(font)
         if fm.horizontalAdvance(text) > max_w:
             text = QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, int(max_w))
+            fm = QFontMetricsF(font)
+        res = (text, font, fm)
+        if len(self._fit_cache) > 160:
+            self._fit_cache.pop(next(iter(self._fit_cache)))
+        self._fit_cache[key] = res
+        return res
+
+    def _word_layout_width(self, words, font: QFont, factor: float) -> float:
+        """与 _draw_word_line 同口径的布局宽：Σ(advance×factor) + Σ词距。"""
+        return sum(adv * factor + gap for _, _, _, adv, gap in self._word_metrics(words, font))
+
+    def _fit_word_font(self, full: str, words, px: int, weight: QFont.Weight, max_w: float):
+        """逐字行专用字号自适应：宽度模型与槽位布局一致，并预留已唱常驻+弹跳峰值
+        （factor=1+SUNG+BOUNCE，任何时刻实际 scale 都不超过它），长句/大字号不越界裁切。"""
+        key = ("W", full, tuple((int(w[0]), int(w[1]), w[2]) for w in words),
+               int(px), weight, int(max_w))
+        hit = self._fit_cache.get(key)
+        if hit is not None:
+            return hit
+        factor = 1.0 + WORD_SUNG_SCALE + WORD_BOUNCE_SCALE
+        font = QFont(FONT_FAMILY)
+        font.setWeight(weight)
+        font.setPixelSize(int(px))
+        while px > 13 and self._word_layout_width(words, font, factor) > max_w:
+            px -= 2
+            font.setPixelSize(int(px))
+        fm = QFontMetricsF(font)
+        text = full
+        if self._word_layout_width(words, font, factor) > max_w:
+            text = QFontMetrics(font).elidedText(full, Qt.TextElideMode.ElideRight, int(max_w))
             fm = QFontMetricsF(font)
         res = (text, font, fm)
         if len(self._fit_cache) > 160:
@@ -801,8 +918,34 @@ class LyricsWindow(QWidget):
         self._text_art_cache[key] = art
         return art
 
+    @staticmethod
+    def _split_cjk_units(ws, we, wtxt):
+        """中文多字词拆成逐字单元（时间在词内均分），使弹跳按字进行、
+        单字放大扩张只有约 3px，不会像整词放大那样压到邻字。拉丁词保持整词。
+        按字素簇拆：组合附加符/变体选择符/ZWJ 并入前一基字，不单独成单元；
+        CJK 判定用显式区间，避免把 emoji 等码点>0x2E80 的字符误当中文。"""
+        clusters = []
+        join_next = False
+        for ch in wtxt:
+            cp = ord(ch)
+            if clusters and (join_next or unicodedata.combining(ch)
+                             or 0xFE00 <= cp <= 0xFE0F or cp == 0x200D):
+                clusters[-1] += ch
+                join_next = (cp == 0x200D)   # ZWJ 后的基字也并入同一字素簇
+            else:
+                clusters.append(ch)
+                join_next = False
+        if len(clusters) <= 1 or not any(_is_cjk_cp(ord(c[0])) for c in clusters):
+            return [(ws, we, wtxt)]
+        span = max(0, we - ws)
+        n = len(clusters)
+        return [(ws + span * i / n, ws + span * (i + 1) / n, c)
+                for i, c in enumerate(clusters)]
+
     def _word_metrics(self, words, font: QFont):
-        """缓存每个字(词)在整行中的左右边界宽度（逻辑像素）。"""
+        """逐字/逐词单元的 (ws, we, txt, adv, gap)：adv 为该单元 advance（含尾随空格），
+        gap 为其后间距（词边界无空白时补词间距，词内为 0 保持紧排）。
+        只依赖 words+字体，缓存避免每帧重复 horizontalAdvance。"""
         w = font.weight()
         wv = int(w.value) if hasattr(w, "value") else int(w)
         key = (tuple((int(x[0]), int(x[1]), x[2]) for x in words), font.pixelSize(), wv)
@@ -810,13 +953,21 @@ class LyricsWindow(QWidget):
         if hit is not None:
             return hit
         fm = QFontMetricsF(font)
-        cur = ""
+        wg = font.pixelSize() * WORD_GAP_RATIO
         out = []
-        for ws, we, wtxt in words:
-            w0 = fm.horizontalAdvance(cur)
-            cur += wtxt
-            w1 = fm.horizontalAdvance(cur)
-            out.append((int(ws), int(we), wtxt, w0, w1))
+        for wi, (ws, we, wtxt) in enumerate(words):
+            units = self._split_cjk_units(ws, we, wtxt)
+            nxt = words[wi + 1][2] if wi + 1 < len(words) else ""
+            for j, (a, b, t) in enumerate(units):
+                if wi == len(words) - 1:
+                    gap = 0.0   # 末词不再补词距，避免整行居中左偏
+                elif j < len(units) - 1:
+                    gap = 0.0
+                elif t[-1:].isspace() or nxt[:1].isspace():
+                    gap = 0.0
+                else:
+                    gap = wg
+                out.append((int(a), int(b), t, fm.horizontalAdvance(t), gap))
         if len(self._word_cache) > 160:
             self._word_cache.pop(next(iter(self._word_cache)))
         self._word_cache[key] = out
@@ -866,7 +1017,7 @@ class LyricsWindow(QWidget):
 
     def _draw_word_line(self, p: QPainter, words, font: QFont, cx: float, top: float,
                         pos_ms: float, stroke: float | None = None, outline_alpha: int = 205,
-                        bounce: bool = True):
+                        bounce: bool = True, line_height: float | None = None):
         """逐字/逐词卡拉OK + 逐字弹跳（按 Apple Music 小窗逐帧实测复刻）：
         开唱时该字/词在约 0.5s 内上浮约 25% 字高、峰值放大到 1.17 倍再回落；
         拖长音（R&B 哼唱等）保持峰值直到该字唱完再回落；唱完的字保持约 4% 放大与轻微上提；
@@ -876,20 +1027,17 @@ class LyricsWindow(QWidget):
             return
         sw = stroke if stroke is not None else max(3.0, font.pixelSize() * 0.13)
         metrics = self._word_metrics(words, font)
-        fm = QFontMetricsF(font)
-        # 整行宽度直接用逐字缓存的累计前缀宽（末字 w1），不再每帧重算 horizontalAdvance
-        full_w = metrics[-1][4] if metrics else fm.horizontalAdvance(text)
-        line_left = cx - full_w / 2.0
-        line_bottom = top + fm.height()
+        lh = line_height if line_height is not None else QFontMetricsF(font).height()
+        line_bottom = top + lh
         fs = font.pixelSize()
         sung_lift = max(1.0, fs * WORD_SUNG_LIFT)
         bounce_lift = max(1.8, fs * WORD_BOUNCE_LIFT)
-        for ws, we, wtxt, w0, w1 in metrics:
-            draw_txt = wtxt.rstrip()
-            if not draw_txt.strip():
-                continue
-            wpad, wtw, wth, pm_base, pm_hi = self._text_art(
-                draw_txt, font, sw, outline_alpha, C_BASE, C_HILITE)
+        # 第一遍：算每单元缩放/上浮/扫光进度，并按「advance×缩放」预留槽宽。
+        # 弹跳放大时槽变宽、把邻字推开，字形始终不超出自己的槽 → 不会重合；
+        # 静态（scale=1）槽宽=advance，保持 Apple 式紧排。
+        units = []
+        total = 0.0
+        for ws, we, wtxt, adv, gap in metrics:
             age = pos_ms - ws
             wave = self._word_bounce_wave(age, we - ws) if bounce else 0.0
             # 该字本身的扫光进度：0=未唱，1=已唱完
@@ -908,10 +1056,22 @@ class LyricsWindow(QWidget):
                 wprog = 0.0
             scale = 1.0 + WORD_SUNG_SCALE * wprog + WORD_BOUNCE_SCALE * wave
             lift = sung_lift * wprog + bounce_lift * wave
-            # 以词块底部中心为锚点上浮/缩放，上移主要来自放大，避免挤压下方翻译
-            anchor_x = line_left + w0 + wtw / 2.0
+            slot = adv * scale
+            units.append((ws, we, wtxt, gap, wave, wprog, scale, lift, slot))
+            total += slot + gap
+        cursor = cx - total / 2.0
+        for ws, we, wtxt, gap, wave, wprog, scale, lift, slot in units:
+            draw_txt = wtxt.rstrip()
+            slot_left = cursor
+            cursor += slot + gap
+            if not draw_txt.strip():
+                continue
+            wpad, wtw, wth, pm_base, pm_hi = self._text_art(
+                draw_txt, font, sw, outline_alpha, C_BASE, C_HILITE)
+            # 字形居中于自己的槽，缩放以槽底中心为锚点 → 放大不越槽、不压邻字
+            anchor_x = slot_left + slot / 2.0
             anchor_y = line_bottom
-            x_pix = line_left + w0 - wpad
+            x_pix = anchor_x - wtw / 2.0 - wpad
             y_pix = top - wpad
             p.save()
             if wave != 0.0 or wprog > 0.0:
@@ -923,7 +1083,7 @@ class LyricsWindow(QWidget):
                 p.drawPixmap(QPointF(x_pix, y_pix), pm_hi)
             elif pos_ms > ws:
                 dur = we - ws
-                pr = 1.0 if dur <= 0 else max(0.0, min(1.0, age / float(dur)))
+                pr = 1.0 if dur <= 0 else max(0.0, min(1.0, (pos_ms - ws) / float(dur)))
                 if pr > 0.0:
                     p.save()
                     p.setClipRect(QRectF(x_pix + wpad - 4.0, y_pix,
@@ -1104,7 +1264,10 @@ class LyricsWindow(QWidget):
                 continue
             words = ln.get("w")
             full = ("".join(w[2] for w in words) if words else ln["text"]) or "♪"
-            text, font, fm = self._fit_font(full, fs, QFont.Weight.Bold, max_w)
+            if words:
+                text, font, fm = self._fit_word_font(full, words, fs, QFont.Weight.Bold, max_w)
+            else:
+                text, font, fm = self._fit_font(full, fs, QFont.Weight.Bold, max_w)
             if ai > 0:
                 layout.append(("gap", None, mid_gap))
             layout.append(("cur", {"ln": ln, "text": text, "full": full, "font": font, "fm": fm}, fm.height()))
@@ -1149,7 +1312,8 @@ class LyricsWindow(QWidget):
                 words = ln.get("w")
                 # 逐字源（TTML/QRC）：按真实字级时间戳扫光 + 每个字/词轻微弹跳
                 if words and payload["text"] == payload["full"]:
-                    self._draw_word_line(p, words, payload["font"], cx, y, pos, bounce=bounce)
+                    self._draw_word_line(p, words, payload["font"], cx, y, pos, bounce=bounce,
+                                         line_height=payload["fm"].height())
                 else:
                     self._draw_text(p, payload["text"], payload["font"], cx, y, C_BASE,
                                     hilite=C_HILITE, progress=progress)

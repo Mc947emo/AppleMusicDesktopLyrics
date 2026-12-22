@@ -405,7 +405,10 @@ class Controller(QObject):
             samples = self.clock.sample_count()
             if st.startswith("已连接"):
                 pid_part = st.split(" ")[1].strip("（）") if " " in st else ""
-                self.act_clock.setText(f"时钟模式：内部时钟（逐字高精度）  {pid_part} · 样本 {samples}")
+                if self.window.clock_trusted():
+                    self.act_clock.setText(f"时钟模式：内部时钟（逐字高精度）  {pid_part} · 样本 {samples}")
+                else:
+                    self.act_clock.setText(f"时钟模式：兼容模式（内部时钟校验偏差，已回退 SMTC）  {pid_part}")
             else:
                 short = st
                 if short.startswith("挂接失败"):

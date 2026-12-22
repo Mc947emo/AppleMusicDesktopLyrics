@@ -124,6 +124,8 @@ class SmtcWorker(QThread):
         last_err = None
         last_lu = None
         est = _ClockEstimator()
+        raw_at = time.monotonic()   # 原始时间轴最近一次刷新（monotonic），供交叉校验新鲜度
+        prev_raw = None
 
         while not self._stop.is_set():
             try:
@@ -137,6 +139,8 @@ class SmtcWorker(QThread):
                 if session is None:
                     est.reset()
                     last_lu = None
+                    prev_raw = None
+                    raw_at = time.monotonic()
                     if not last_none:
                         last_none = True
                         self.state.emit({"found": False, "ts": time.monotonic()})
@@ -178,6 +182,9 @@ class SmtcWorker(QThread):
 
                 key = (props["title"], props["artist"])
                 pos_ms = est.update(now, key, status, raw_ms, end_ms, elapsed_ms, lu_changed)
+                if lu_changed or prev_raw is None or abs(raw_ms - prev_raw) > 1.0:
+                    raw_at = now
+                prev_raw = raw_ms
 
                 self.state.emit({
                     "found": True,
@@ -188,11 +195,14 @@ class SmtcWorker(QThread):
                     "position_ms": pos_ms,
                     "duration_ms": max(0.0, end_ms),
                     "ts": time.monotonic(),
+                    "raw_change_ts": raw_at,
                 })
             except Exception as e:
                 msg = repr(e)
                 est.reset()
                 last_lu = None
+                prev_raw = None
+                raw_at = time.monotonic()
                 if msg != last_err:
                     last_err = msg
                     logging.warning("SMTC 读取异常: %s", msg)
