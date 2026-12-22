@@ -84,12 +84,54 @@ class LyricsService(QObject):
     """后台抓歌词（缓存命中时同步返回）。"""
     loaded = Signal(str, object)
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._upgrading = set()
+        self._upgrading_lock = threading.Lock()
+
+    def _maybe_schedule_apple_upgrade(self, key: str, title: str, artist: str,
+                                      duration_ms: int, data):
+        """非官方 TTML 歌词先用着，后台再补查一次官方 TTML（切歌后 Apple 可能晚 1-3 秒才加载）。"""
+        if not isinstance(data, dict) or not data.get("lines"):
+            return
+        if data.get("source") == "Apple Music 官方TTML":
+            return
+        with self._upgrading_lock:
+            if key in self._upgrading:
+                return
+            self._upgrading.add(key)
+        ref_lines = data["lines"]
+
+        def work():
+            try:
+                time.sleep(1.0)
+                duration_s = (float(duration_ms) / 1000.0) if duration_ms else None
+                res = lyrics.search_apple_mem_with_ref(
+                    title, artist, duration_s, ref_lines, attempts=4, sleep_s=0.45)
+                if not res or not res.get("lines"):
+                    return
+                out = {"v": lyrics.CACHE_VERSION, "title": title, "artist": artist,
+                       "source": res.get("source") or "Apple Music 官方TTML",
+                       "kind": "word", "lines": res["lines"]}
+                lyrics.save_cache(title, artist, out)
+                logging.info("官方 TTML 后台补校已替换: %s - %s | %d 行",
+                             title, artist, len(out["lines"]))
+                self.loaded.emit(key, out)
+            except Exception as e:
+                logging.debug("官方 TTML 后台补校异常 %s - %s: %r", title, artist, e)
+            finally:
+                with self._upgrading_lock:
+                    self._upgrading.discard(key)
+
+        threading.Thread(target=work, name="apple-ttml-upgrade", daemon=True).start()
+
     def request(self, title: str, artist: str, duration_ms: int, force: bool = False, album: str = ""):
         key = lyrics.cache_key(title, artist)
         if not force:
             cached = lyrics.load_cache(title, artist)
             if cached is not None:
                 self.loaded.emit(key, cached)
+                self._maybe_schedule_apple_upgrade(key, title, artist, duration_ms, cached)
                 return
 
         def work():
@@ -103,6 +145,7 @@ class LyricsService(QObject):
                     out = data
                     lyrics.save_cache(title, artist, out)
                 self.loaded.emit(key, out)
+                self._maybe_schedule_apple_upgrade(key, title, artist, duration_ms, out)
             except Exception as e:
                 logging.warning("获取歌词失败 %s - %s: %r", title, artist, e)
                 self.loaded.emit(key, {"error": True})
@@ -229,6 +272,10 @@ class Controller(QObject):
         self.act_late.triggered.connect(lambda: self.change_offset(-100))
         self.act_offset_reset = self.menu_lyrics_settings.addAction("当前歌偏移归零")
         self.act_offset_reset.triggered.connect(lambda: self.change_offset(None))
+        self.menu_lyrics_settings.addSeparator()
+        self.act_bounce = self.menu_lyrics_settings.addAction("歌词逐字弹跳")
+        self.act_bounce.setCheckable(True)
+        self.act_bounce.triggered.connect(self.toggle_line_bounce)
         m.addMenu(self.menu_lyrics_settings)
 
         m.addSeparator()
@@ -257,6 +304,7 @@ class Controller(QObject):
         self.act_topmost.setChecked(bool(self.settings.get("force_topmost", True)))
         self.act_trans.setChecked(bool(self.settings.get("show_translation", True)))
         self.act_header.setChecked(bool(self.settings.get("show_header", True)))
+        self.act_bounce.setChecked(bool(self.settings.get("line_bounce", True)))
         self.act_autostart.setChecked(autostart.is_enabled())
         try:
             hwnd = amwindow.find_main_window()
@@ -466,12 +514,17 @@ class Controller(QObject):
     def toggle_translation(self, checked):
         self.settings["show_translation"] = bool(checked)
         self.persist()
-        self.window.update()
+        self.window.relayout()
 
     def toggle_header(self, checked):
         self.settings["show_header"] = bool(checked)
         self.persist()
         self.window.relayout()
+
+    def toggle_line_bounce(self, checked):
+        self.settings["line_bounce"] = bool(checked)
+        self.persist()
+        self.window.update()
 
     def on_control_clicked(self, cmd: str):
         logging.info("悬停控制条: %s", cmd)

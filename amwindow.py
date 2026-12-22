@@ -110,6 +110,103 @@ user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintyp
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
 user32.AttachThreadInput.restype = wintypes.BOOL
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+user32.SetWindowLongW.restype = ctypes.c_long
+
+GWL_EXSTYLE = -20
+WS_EX_NOACTIVATE = 0x08000000
+
+
+def _signed32(v: int) -> int:
+    v = int(v) & 0xFFFFFFFF
+    return v - 0x100000000 if v >= 0x80000000 else v
+
+
+def get_window_pid(hwnd) -> int:
+    if not hwnd:
+        return 0
+    p = wintypes.DWORD(0)
+    try:
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+    except Exception:
+        return 0
+    return int(p.value)
+
+
+def begin_no_activate(hwnd):
+    """读取队列前临时加 WS_EX_NOACTIVATE，防止 UIA Toggle 把 Apple Music 抢到前台。
+
+    返回原 GWL_EXSTYLE（用于恢复）；失败返回 None。
+    """
+    if not hwnd:
+        return None
+    try:
+        old = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        new = (old & 0xFFFFFFFF) | WS_EX_NOACTIVATE
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, _signed32(new))
+        return int(old) & 0xFFFFFFFF
+    except Exception as e:
+        logging.warning("临时设置 WS_EX_NOACTIVATE 失败: %r", e)
+        return None
+
+
+def end_no_activate(hwnd, old_style) -> None:
+    if not hwnd or old_style is None:
+        return
+    try:
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, _signed32(int(old_style)))
+    except Exception as e:
+        logging.warning("恢复 GWL_EXSTYLE 失败: %r", e)
+
+
+def get_foreground_window() -> int:
+    try:
+        return int(user32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def force_foreground(hwnd) -> bool:
+    """后台进程尝试把 hwnd 恢复为前台窗口（读取队列后的兜底，不改变窗口 Z 序）。"""
+    if not hwnd or not user32.IsWindow(hwnd):
+        return False
+    try:
+        if user32.GetForegroundWindow() == hwnd:
+            return True
+        cur = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(cur, None) if cur else 0
+        tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        att1 = bool(fg_tid and fg_tid != cur_tid and
+                    user32.AttachThreadInput(cur_tid, fg_tid, True))
+        att2 = bool(tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid and
+                    user32.AttachThreadInput(cur_tid, tgt_tid, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if att2:
+                user32.AttachThreadInput(cur_tid, tgt_tid, False)
+            if att1:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        return user32.GetForegroundWindow() == hwnd
+    except Exception as e:
+        logging.warning("恢复原前台窗口失败: %r", e)
+        return False
+
+
+def restore_foreground(prev_hwnd, only_if_pid: int | None = None) -> bool:
+    """兜底：若当前前台被 Apple Music 抢走，且原前台窗口仍可见，就把焦点还回去。"""
+    if not prev_hwnd or prev_hwnd == user32.GetForegroundWindow():
+        return False
+    if not user32.IsWindow(prev_hwnd) or not user32.IsWindowVisible(prev_hwnd):
+        return False
+    cur = user32.GetForegroundWindow()
+    if only_if_pid is not None and get_window_pid(cur) != int(only_if_pid):
+        return False
+    return force_foreground(prev_hwnd)
 
 
 def find_main_window(pid: int | None = None):

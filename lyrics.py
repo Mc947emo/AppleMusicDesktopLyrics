@@ -577,6 +577,55 @@ def _search_apple_mem(title: str, artist: str, duration_s: float | None, album: 
         return _search_apple_mem_locked(title, artist, duration_s, album)
 
 
+def _pick_verified_apple_candidate(matches: list[dict], rb: str, verbose: bool = True):
+    """对候选 TTML 做文本校验，绝不凭时长直接认领（不同歌曲可能同为 4:16）。"""
+    scored = []
+    for c in matches[:8]:
+        lines = _ttml_lines_from_text(c["raw"])
+        if not lines:
+            continue
+        sim = _bigram_dice(_lines_text_blob(lines), rb)
+        scored.append((sim, c, lines))
+    if not scored:
+        return None
+    scored.sort(key=lambda x: -x[0])
+    best_sim, best_c, best_lines = scored[0]
+    second = scored[1][0] if len(scored) > 1 else 0.0
+    if best_sim >= 0.35 and (len(scored) == 1 or best_sim - second >= 0.08):
+        if verbose:
+            logging.info("AppleMusic 内存 TTML 文本校验通过：候选 %d 份，相似度 %.2f/%.2f",
+                         len(matches), best_sim, second)
+        return _make_apple_result(best_lines, best_c)
+    if verbose:
+        logging.info("AppleMusic 内存 TTML 文本校验不通过：候选 %d 份，最高相似度 %.2f（可能是上一首残留）",
+                     len(matches), best_sim)
+    return None
+
+
+def search_apple_mem_with_ref(title: str, artist: str, duration_s: float | None,
+                              ref_lines: list, attempts: int = 4, sleep_s: float = 0.45):
+    """后台用已显示的歌词作参照，再找一次当前歌的官方 TTML（处理切歌后才加载完的情况）。"""
+    rb = _lines_text_blob(ref_lines)
+    if not rb:
+        return None
+    for i in range(max(1, int(attempts))):
+        try:
+            with _APPLE_MEM_LOCK:
+                scan = amlyrics.scan_ttml()
+                if scan:
+                    matches = _duration_matches(scan, duration_s)
+                    if matches:
+                        res = _pick_verified_apple_candidate(matches, rb, verbose=False)
+                        if res:
+                            logging.info("AppleMusic 官方 TTML 后台补校成功：%s - %s", title, artist)
+                            return res
+        except Exception as e:
+            logging.debug("官方 TTML 后台补校异常 %s - %s: %r", title, artist, e)
+        if i < attempts - 1:
+            time.sleep(sleep_s)
+    return None
+
+
 def _search_apple_mem_locked(title: str, artist: str, duration_s: float | None, album: str = ""):
     key = cache_key(title, artist)
     prev_key = _APPLE_MEM_PREV.get("key")
@@ -611,51 +660,15 @@ def _search_apple_mem_locked(title: str, artist: str, duration_s: float | None, 
         ref_blob_cache["v"] = blob
         return blob
 
-    def pick_candidate(pool: list[dict], allow_single_unverified: bool):
+    def pick_candidate(pool: list[dict]):
         matches = _duration_matches(pool, duration_s)
         if not matches:
             return None
-        if len(matches) == 1:
-            c = matches[0]
-            if allow_single_unverified:
-                return _parse_apple_candidate(c)
-            rb = ref_blob()
-            if not rb:
-                return None
-            lines = _ttml_lines_from_text(c["raw"])
-            if not lines:
-                return None
-            sim = _bigram_dice(_lines_text_blob(lines), rb)
-            if sim >= 0.35:
-                logging.info("AppleMusic 内存 TTML 文本校验 %.2f 通过", sim)
-                return _make_apple_result(lines, c)
-            logging.info("AppleMusic 内存 TTML 文本校验 %.2f 不通过", sim)
-            return None
-
-        # 多份候选时长都接近：用歌词文本相似度挑（绝不乱选）
         rb = ref_blob()
         if not rb:
             logging.info("AppleMusic 内存 TTML 有 %d 份时长接近但无参照文本，跳过", len(matches))
             return None
-        scored = []
-        for c in matches[:8]:
-            lines = _ttml_lines_from_text(c["raw"])
-            if not lines:
-                continue
-            sim = _bigram_dice(_lines_text_blob(lines), rb)
-            scored.append((sim, c, lines))
-        if not scored:
-            return None
-        scored.sort(key=lambda x: -x[0])
-        best_sim, best_c, best_lines = scored[0]
-        second = scored[1][0] if len(scored) > 1 else 0.0
-        if best_sim >= 0.35 and (len(scored) == 1 or best_sim - second >= 0.08):
-            logging.info("AppleMusic 内存 TTML 多候选 %d 份，文本相似度 %.2f/%.2f 命中",
-                         len(matches), best_sim, second)
-            return _make_apple_result(best_lines, best_c)
-        logging.info("AppleMusic 内存 TTML 多候选 %d 份，最高相似度 %.2f 不够明确，跳过",
-                     len(matches), best_sim)
-        return None
+        return _pick_verified_apple_candidate(matches, rb, verbose=True)
 
     last_hashes = set()
     try:
@@ -669,19 +682,16 @@ def _search_apple_mem_locked(title: str, artist: str, duration_s: float | None, 
             if changed_song:
                 fresh = [c for c in scan if c.get("sha1") not in prev_hashes]
                 if fresh:
-                    # 优先用新出现的 TTML；若只有一份且时长唯一，直接确认
-                    pool_matches = _duration_matches(fresh, duration_s)
-                    allow_unverified = (len(pool_matches) == 1)
-                    res = pick_candidate(fresh, allow_single_unverified=allow_unverified)
+                    res = pick_candidate(fresh)
                     if res:
                         return res
-                    # 新候选校验失败（可能只是预加载的别首歌）→ 不继续死等，看全量
+                    # 新候选校验失败（可能是上一首残留/预加载的别首歌）→ 继续等下一轮
                 if not fresh and attempt < tries - 1:
                     time.sleep(_APPLE_MEM_RETRY_SLEEP)
                     continue
 
             # 没有“新出现”的 TTML（可能是预加载/回放/首次启动），对全量候选做校验
-            res = pick_candidate(scan, allow_single_unverified=not changed_song)
+            res = pick_candidate(scan)
             if res:
                 return res
             if attempt < tries - 1 and not scan:

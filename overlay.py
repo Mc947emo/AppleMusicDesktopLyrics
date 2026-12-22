@@ -3,6 +3,7 @@
 import bisect
 import ctypes
 import logging
+import math
 import time
 
 from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QEvent, Signal
@@ -14,7 +15,7 @@ FONT_FAMILY = "Microsoft YaHei UI"
 
 C_BASE = QColor(255, 255, 255, 130)      # 当前行：还没唱到的字
 C_HILITE = QColor(255, 255, 255, 255)    # 当前行：已经唱到的字
-C_NEXT = QColor(255, 255, 255, 172)      # 下一行
+C_NEXT = QColor(255, 255, 255, 172)      # 兼容保留：下一行
 C_TRANS = QColor(255, 255, 255, 215)     # 翻译
 C_DIM = QColor(255, 255, 255, 195)       # 提示文字
 C_HEADER = QColor(255, 255, 255, 230)    # 顶部「歌名 · 歌手」
@@ -40,6 +41,19 @@ MODE_TEXT = {
 
 # 前奏/间奏超过这个时长就显示 •••，避免句间 0.3s 的换气空隙也闪出间奏符号
 INTERLUDE_GAP_MS = 1500.0
+# 逐字弹跳（按 Apple Music 小窗逐帧录屏实测复刻）：
+# 每个字/词开唱后约 0.5s 内完成一次上浮放大：约 0.27s 到顶，随后平滑回落落定；
+# 放大 17%（以底部中心为锚点，字顶约上移 25% 字高、字底仅上移约 8%），唱完后保持约 4% 的轻微放大上提。
+WORD_BOUNCE_MS = 500.0
+WORD_BOUNCE_RISE = 0.48    # 前 48% 时间升到最高点（约 240ms）
+WORD_BOUNCE_HOLD = 0.62    # 48%–62% 在顶点短暂停留（约 70ms，Apple 实测约 0.1s 平台）
+WORD_BOUNCE_LIFT = 0.085   # 弹跳额外上浮幅度 = 字号 × 该比例
+WORD_BOUNCE_SCALE = 0.13   # 弹跳额外放大 13%（叠加唱完后的 4% 常驻放大，峰值共 17%）
+WORD_SUNG_SCALE = 0.04     # 已唱字常驻轻微放大（Apple 实测约 3.7%）
+WORD_SUNG_LIFT = 0.05      # 已唱字常驻轻微上提 = 字号 × 该比例
+# 间奏 ••• 呼吸脉冲：周期约 3.9 秒（按《明明就》前奏录屏实测的 4.5/8.5/12.4/16.3/19.9s 峰值对齐）
+INTERLUDE_PULSE_MS = 3900.0
+INTERLUDE_PULSE_PHASE_MS = 1310.0
 
 
 class LyricsWindow(QWidget):
@@ -471,6 +485,7 @@ class LyricsWindow(QWidget):
         self._times = []
         self._has_overlap = False
         self._mode = "loading"
+        self._relayout()
         self.update()
 
     @staticmethod
@@ -564,7 +579,6 @@ class LyricsWindow(QWidget):
         return False
 
     def set_lyrics(self, data):
-        old_multi = self._has_overlap
         if not isinstance(data, dict) or data.get("error"):
             self._lines = []
             self._times = []
@@ -588,8 +602,7 @@ class LyricsWindow(QWidget):
             self._has_overlap = False
             self._mode = "notfound"
         self._last_paint_t = time.monotonic()
-        if self._has_overlap != old_multi:
-            self._relayout()
+        self._relayout()
         self.update()
 
     def apply_state(self, st: dict):
@@ -686,18 +699,20 @@ class LyricsWindow(QWidget):
         return pos
 
     def _tick(self):
-        if self._mode == "ready" and self.isVisible() and self._status == "playing":
+        if self._mode == "ready" and self.isVisible():
             now = time.monotonic()
-            # 绘制看门狗：Windows 改分辨率/缩放后，分层窗口偶尔会停止收到重绘；
-            # 若 2.5 秒没有进入 paintEvent，就重建一次窗口表面并重新排版。
-            if now - self._last_paint_t > 2.5 and now - self._last_recover_t > 3.0:
-                self._last_recover_t = now
-                logging.warning("绘制看门狗：超过 2.5 秒未重绘，重建歌词窗表面")
-                self._relayout()
-                self._clamp_to_screen()
-                self._force_surface_rebuild()
-                self._last_paint_t = now
-            self.update()
+            if self._status == "playing":
+                # 绘制看门狗：Windows 改分辨率/缩放后，分层窗口偶尔会停止收到重绘；
+                # 若 2.5 秒没有进入 paintEvent，就重建一次窗口表面并重新排版。
+                if now - self._last_paint_t > 2.5 and now - self._last_recover_t > 3.0:
+                    self._last_recover_t = now
+                    logging.warning("绘制看门狗：超过 2.5 秒未重绘，重建歌词窗表面")
+                    self._relayout()
+                    self._clamp_to_screen()
+                    self._force_surface_rebuild()
+                    self._last_paint_t = now
+            if self._status == "playing":
+                self.update()
 
     # ------------------------------------------------------------ 绘制
 
@@ -775,7 +790,7 @@ class LyricsWindow(QWidget):
             p2.end()
 
         art = (pad, tw, th, pm_base, pm_hi)
-        if len(self._text_art_cache) > 64:
+        if len(self._text_art_cache) > 256:
             self._text_art_cache.pop(next(iter(self._text_art_cache)))
         self._text_art_cache[key] = art
         return art
@@ -796,7 +811,7 @@ class LyricsWindow(QWidget):
             cur += wtxt
             w1 = fm.horizontalAdvance(cur)
             out.append((int(ws), int(we), wtxt, w0, w1))
-        if len(self._word_cache) > 96:
+        if len(self._word_cache) > 160:
             self._word_cache.pop(next(iter(self._word_cache)))
         self._word_cache[key] = out
         return out
@@ -812,50 +827,94 @@ class LyricsWindow(QWidget):
         if hilite is not None and progress > 0.0 and pm_hi is not None:
             pr = min(1.0, float(progress))
             p.save()
-            p.setClipRect(QRectF(ox + pad - 4.0, oy, 4.0 + tw * pr, th + pad * 2.0))
+            p.setClipRect(QRectF(ox + pad - 4.0, oy, 4.0 + tw * pr, th + pad * 2.0),
+                          Qt.ClipOperation.IntersectClip)
             p.drawPixmap(ox, oy, pm_hi)
             p.restore()
         return tw, th
 
+    @staticmethod
+    def _word_bounce_wave(age_ms: float, word_dur_ms: float = 0.0) -> float:
+        """逐字弹跳曲线：峰值放大/上提，然后回落。
+
+        普通短字沿用 Apple Music 实测的 500ms 时序（240ms 升到顶 + 70ms 顶点 + 190ms 回落）。
+        R&B 拖长音/哼唱：顶点保持到该字/词真正唱完（word_dur_ms），再沿原来的 190ms
+        曲线回落——例如 1.66s 的「回」会保持抬起约 1.66s 再落下，而不是 0.5s 就结束。
+        """
+        rise_ms = WORD_BOUNCE_MS * WORD_BOUNCE_RISE
+        base_hold_end = WORD_BOUNCE_MS * WORD_BOUNCE_HOLD
+        fall_ms = max(1.0, WORD_BOUNCE_MS - base_hold_end)
+        hold_end = max(base_hold_end, max(0.0, float(word_dur_ms or 0.0)))
+        total_ms = hold_end + fall_ms
+        if age_ms <= 0.0 or age_ms >= total_ms:
+            return 0.0
+        if age_ms < rise_ms:
+            k = age_ms / rise_ms
+            return 0.5 - 0.5 * math.cos(math.pi * k)
+        if age_ms < hold_end:
+            return 1.0
+        k = (age_ms - hold_end) / fall_ms
+        return (1.0 - k) ** 2
+
     def _draw_word_line(self, p: QPainter, words, font: QFont, cx: float, top: float,
-                        pos_ms: float, stroke: float | None = None, outline_alpha: int = 205):
-        """逐字/逐词卡拉OK：严格按字级时间戳从左到右平滑扫光，长音/转音也按实际时长扫完，
-        与 Apple Music 原生歌词填充进度保持一致。"""
+                        pos_ms: float, stroke: float | None = None, outline_alpha: int = 205,
+                        bounce: bool = True):
+        """逐字/逐词卡拉OK + 逐字弹跳（按 Apple Music 小窗逐帧实测复刻）：
+        开唱时该字/词在约 0.5s 内上浮约 25% 字高、峰值放大到 1.17 倍再回落；
+        拖长音（R&B 哼唱等）保持峰值直到该字唱完再回落；唱完的字保持约 4% 放大与轻微上提；
+        整句本身不跳动。"""
         text = "".join(w[2] for w in words)
         if not text:
             return
         sw = stroke if stroke is not None else max(3.0, font.pixelSize() * 0.13)
-        pad, tw, th, pm_base, pm_hi = self._text_art(text, font, sw, outline_alpha, C_BASE, C_HILITE)
-        x = cx - tw / 2.0
-        ox, oy = int(round(x - pad)), int(round(top - pad))
-        p.drawPixmap(ox, oy, pm_base)
-
         metrics = self._word_metrics(words, font)
-        k = -1
-        for i, m in enumerate(metrics):
-            if pos_ms >= m[0]:
-                k = i
+        fm = QFontMetricsF(font)
+        full_w = fm.horizontalAdvance(text)
+        line_left = cx - full_w / 2.0
+        line_bottom = top + fm.height()
+        fs = font.pixelSize()
+        sung_lift = max(1.0, fs * WORD_SUNG_LIFT)
+        bounce_lift = max(1.8, fs * WORD_BOUNCE_LIFT)
+        for ws, we, wtxt, w0, w1 in metrics:
+            draw_txt = wtxt.rstrip()
+            if not draw_txt.strip():
+                continue
+            wpad, wtw, wth, pm_base, pm_hi = self._text_art(
+                draw_txt, font, sw, outline_alpha, C_BASE, C_HILITE)
+            age = pos_ms - ws
+            wave = self._word_bounce_wave(age, we - ws) if bounce else 0.0
+            # 该字本身的扫光进度：0=未唱，1=已唱完
+            if pos_ms >= we:
+                wprog = 1.0
+            elif pos_ms > ws and we > ws:
+                wprog = max(0.0, min(1.0, age / float(we - ws)))
             else:
-                break
-        if k < 0:
-            return
-
-        ws, we, wtxt, w0, w1 = metrics[k]
-        dur = we - ws
-        if dur <= 0:
-            pr = 1.0
-        else:
-            # 不截断长音/转音：按字级实际时长线性推进（Apple Music 原生也是这么扫的）
-            pr = (pos_ms - ws) / float(dur)
-            if pr < 0.0:
-                pr = 0.0
-            elif pr > 1.0:
-                pr = 1.0
-        boundary_w = w0 + (w1 - w0) * pr
-        if boundary_w > 0.5:
+                wprog = 0.0
+            scale = 1.0 + WORD_SUNG_SCALE * wprog + WORD_BOUNCE_SCALE * wave
+            lift = sung_lift * wprog + bounce_lift * wave
+            # 以词块底部中心为锚点上浮/缩放，上移主要来自放大，避免挤压下方翻译
+            anchor_x = line_left + w0 + wtw / 2.0
+            anchor_y = line_bottom
+            x_pix = line_left + w0 - wpad
+            y_pix = top - wpad
             p.save()
-            p.setClipRect(QRectF(ox + pad - 4.0, oy, 4.0 + boundary_w, th + pad * 2.0))
-            p.drawPixmap(ox, oy, pm_hi)
+            if wave != 0.0 or wprog > 0.0:
+                p.translate(anchor_x, anchor_y - lift)
+                p.scale(scale, scale)
+                p.translate(-anchor_x, -anchor_y)
+            p.drawPixmap(QPointF(x_pix, y_pix), pm_base)
+            if pos_ms >= we:
+                p.drawPixmap(QPointF(x_pix, y_pix), pm_hi)
+            elif pos_ms > ws:
+                dur = we - ws
+                pr = 1.0 if dur <= 0 else max(0.0, min(1.0, age / float(dur)))
+                if pr > 0.0:
+                    p.save()
+                    p.setClipRect(QRectF(x_pix + wpad - 4.0, y_pix,
+                                         4.0 + wtw * pr, wth + wpad * 2.0),
+                                  Qt.ClipOperation.IntersectClip)
+                    p.drawPixmap(QPointF(x_pix, y_pix), pm_hi)
+                    p.restore()
             p.restore()
 
     def _header_text(self) -> str:
@@ -868,7 +927,7 @@ class LyricsWindow(QWidget):
             return f"{title} · {artist}"
         return title or artist
 
-    def _placeholder_line(self, kind: str) -> dict:
+    def _placeholder_line(self, kind: str, start_ms: float = 0.0, end_ms: float = 0.0) -> dict:
         if kind == "interlude":
             text = "• • •"
         elif self._next_title:
@@ -885,7 +944,51 @@ class LyricsWindow(QWidget):
             "text": text,
             "tr": "", "w": None, "bg": False, "agent": "", "role": "",
             "placeholder": kind,
+            "span_start": start_ms,
+            "span_end": end_ms,
         }
+
+    def _draw_interlude_dots(self, p: QPainter, cx: float, y: float, h: float, fs: float,
+                             pos_ms: float, start_ms: float, end_ms: float, bounce: bool = True):
+        """Apple Music 风格间奏 ••• 动效（按小窗逐帧录屏实测复刻）：
+        三个圆点随间奏进度从左到右依次点亮，同时整组做约 3.8s 周期的呼吸脉冲——
+        变亮、变大、向两侧散开，回落时变暗、缩小、向中间收拢。"""
+        halo = max(1.8, fs * 0.05)
+        cy = y + h * 0.5
+        if not bounce:
+            d = max(7.0, fs * 0.46)
+            spacing = max(11.0, fs * 0.72)
+            p.setPen(Qt.PenStyle.NoPen)
+            for i in range(3):
+                px = cx + (i - 1) * spacing
+                p.setBrush(QColor(0, 0, 0, 105))
+                p.drawEllipse(QPointF(px, cy), d / 2.0 + halo * 0.7, d / 2.0 + halo * 0.7)
+                p.setBrush(C_DIM)
+                p.drawEllipse(QPointF(px, cy), d / 2.0, d / 2.0)
+            return
+        span = max(1.0, float(end_ms - start_ms))
+        prog = max(0.0, min(1.0, (pos_ms - start_ms) / span))
+        t_ms = max(0.0, pos_ms - start_ms)
+        pulse = 0.5 - 0.5 * math.cos(2.0 * math.pi * ((t_ms + INTERLUDE_PULSE_PHASE_MS) / INTERLUDE_PULSE_MS))
+        dmax = fs * 0.66
+        spmax = fs * 0.98
+        spacing = spmax * (0.72 + 0.28 * pulse)
+        p.setPen(Qt.PenStyle.NoPen)
+        lit_windows = ((0.00, 0.42), (0.40, 0.40), (0.72, 0.28))
+        for i in range(3):
+            fill_start, fill_dur = lit_windows[i]
+            lit = max(0.0, min(1.0, (prog - fill_start) / fill_dur))
+            lit = lit * lit * (3.0 - 2.0 * lit)
+            size_k = 0.62 + 0.38 * pulse * (0.48 + 0.52 * lit)
+            d = dmax * size_k
+            base_a = 85.0 + 55.0 * lit
+            pulse_a = (85.0 + 25.0 * lit) * pulse * (0.45 + 0.55 * lit)
+            alpha = int(max(0, min(255, base_a + pulse_a)))
+            px = cx + (i - 1) * spacing
+            p.setBrush(QColor(0, 0, 0, 90))
+            p.drawEllipse(QPointF(px, cy), d / 2.0 + halo, d / 2.0 + halo)
+            p.setBrush(QColor(255, 255, 255, alpha))
+            p.drawEllipse(QPointF(px, cy), d / 2.0, d / 2.0)
 
     def _pick_rows(self, pos_ms: float):
         """选出当前要显示的行：时间重叠的合唱/背景和声最多同时显示两行，并返回下一行预览。
@@ -913,8 +1016,9 @@ class LyricsWindow(QWidget):
                     prev_end = ln["e"]
             gap_ms = next_line["t"] - (prev_end if prev_end is not None else 0)
             if gap_ms >= INTERLUDE_GAP_MS:
-                # 前奏 / 间奏：显示 •••，下面仍预告即将唱到的下一句
-                return [self._placeholder_line("interlude")], next_line
+                # 前奏 / 间奏：显示带动效的 •••，下面仍预告即将唱到的下一句
+                gap_start = prev_end if prev_end is not None else 0.0
+                return [self._placeholder_line("interlude", gap_start, next_line["t"])], next_line
             # 句间短空隙：把下一句作为未高亮的当前行提示（下一行预览再取它后面一句）
             active = [next_line]
         active_ids = {id(x) for x in active}
@@ -966,7 +1070,7 @@ class LyricsWindow(QWidget):
         pos = self._pos_ms()
         active, nxt = self._pick_rows(pos)
         show_trans = bool(self.settings.get("show_translation", True))
-
+        bounce = bool(self.settings.get("line_bounce", True))
         trans_px = max(14, int(fs * 0.48))
         next_px = max(14, int(fs * 0.60))
         mid_gap = max(4, int(fs * 0.14))
@@ -993,7 +1097,8 @@ class LyricsWindow(QWidget):
                 trt, trf, trm = self._fit_font(tr, trans_px, QFont.Weight.DemiBold, max_w)
                 layout.append(("gap", None, gap_trans))
                 layout.append(("trans", {"text": trt, "font": trf, "fm": trm}, trm.height()))
-        # 双声部同时在唱时不显示下一行预览，避免三行挤在一起；单行时保持原来的下一行预览
+
+        # 双声部同时在唱时不显示下一行预览，避免三行挤在一起；单行时保持下一行预览
         if len(active) == 1 and nxt is not None:
             ntext = ("".join(w[2] for w in nxt["w"]) if nxt.get("w") else nxt["text"]) or ""
             if ntext:
@@ -1026,15 +1131,22 @@ class LyricsWindow(QWidget):
                 if pos >= ln["e"]:
                     progress = 1.0
                 words = ln.get("w")
-                # 逐字源（TTML/QRC）：按真实字级时间戳到点整字点亮
+                # 逐字源（TTML/QRC）：按真实字级时间戳扫光 + 每个字/词轻微弹跳
                 if words and payload["text"] == payload["full"]:
-                    self._draw_word_line(p, words, payload["font"], cx, y, pos)
+                    self._draw_word_line(p, words, payload["font"], cx, y, pos, bounce=bounce)
                 else:
                     self._draw_text(p, payload["text"], payload["font"], cx, y, C_BASE,
                                     hilite=C_HILITE, progress=progress)
             elif kind == "placeholder":
-                self._draw_text(p, payload["text"], payload["font"], cx, y, C_DIM,
-                                stroke=max(2.6, fs * 0.07), outline_alpha=175)
+                if payload["ln"].get("placeholder") == "interlude":
+                    self._draw_interlude_dots(
+                        p, cx, y, hh, fs, pos,
+                        payload["ln"].get("span_start", 0.0),
+                        payload["ln"].get("span_end", 0.0),
+                        bounce=bounce)
+                else:
+                    self._draw_text(p, payload["text"], payload["font"], cx, y, C_DIM,
+                                    stroke=max(2.6, fs * 0.07), outline_alpha=175)
             elif kind == "trans":
                 self._draw_text(p, payload["text"], payload["font"], cx, y, C_TRANS,
                                 stroke=max(2.5, fs * 0.085), outline_alpha=170)
@@ -1042,7 +1154,6 @@ class LyricsWindow(QWidget):
                 self._draw_text(p, payload["text"], payload["font"], cx, y, C_NEXT,
                                 stroke=max(2.5, next_px * 0.12), outline_alpha=175)
             y += hh
-
         self._draw_controls_if_hover(p)
 
     # ------------------------------------------------------------ 悬停迷你控制条

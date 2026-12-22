@@ -10,6 +10,9 @@
 - Apple Music 被 ShowWindow(SW_HIDE) 隐藏后 UIA 树会整体消失，因此若窗口当前不可见，
   会临时用 SW_SHOWMINNOACTIVE 最小化显示、读完立刻重新隐藏（窗口不会弹到前台）。
 - 若队列面板原本关闭，读取前自动打开，读完在 finally 里恢复关闭；原本开着则保持不动。
+- WinUI 的 TogglePattern.Toggle() 会把 Apple Music 主窗口激活到前台，连当前游戏/桌面
+  窗口的鼠标键盘焦点一起抢走。读取期间临时给主窗口加 WS_EX_NOACTIVATE 禁止激活，
+  结束后恢复原扩展样式，并兜底把被抢走的前台焦点还给原窗口。
 """
 import ctypes
 import logging
@@ -193,6 +196,11 @@ def read_next_song_once(uia_bundle=None):
     if not hwnd:
         return {"ok": False, "error": "apple_music_window_not_found"}
 
+    prev_fg = amwindow.get_foreground_window()
+    am_pid = amwindow.get_window_pid(hwnd)
+    # 必须在 ShowWindow / UIA Toggle 之前禁用激活：否则 Toggle 会把 Apple Music 抢到前台，
+    # 用户正在玩的游戏（或任何当前窗口）就会丢失鼠标/键盘焦点。
+    old_exstyle = amwindow.begin_no_activate(hwnd)
     was_hidden = not amwindow.is_window_visible(hwnd)
     revealed = None
     try:
@@ -203,8 +211,16 @@ def read_next_song_once(uia_bundle=None):
             time.sleep(0.05)   # 等 WinUI 在最小化可见状态下恢复 UIA 树
         return _read_next_song(uia, UIA, hwnd)
     finally:
-        if revealed:
-            amwindow.end_temp_reveal(revealed, hide=True)
+        try:
+            if revealed:
+                amwindow.end_temp_reveal(revealed, hide=True)
+        finally:
+            amwindow.end_no_activate(hwnd, old_exstyle)
+            # 兜底：若焦点还是被 Apple Music 某个窗口占着，就还给读取前的前台窗口。
+            # 仅在当前焦点属于 Apple Music 进程时才还，避免抢回用户中途主动切换的窗口。
+            if prev_fg and prev_fg != amwindow.get_foreground_window():
+                if amwindow.restore_foreground(prev_fg, only_if_pid=am_pid):
+                    logging.info("读取下一首后恢复原前台窗口 hwnd=%s", prev_fg)
 
 
 def self_check():
