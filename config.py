@@ -25,6 +25,8 @@ DEFAULTS = {
     "show_translation": True,
     "show_header": True,       # 歌词上方常驻显示「歌名 · 歌手」
     "line_bounce": True,       # 逐字弹跳：每个字/词唱到后轻微上浮、放大再回弹
+    "vertical": False,         # 竖排（竖写）歌词：列从右往左、字从上往下
+    "vertical_ltr": False,     # 竖排列方向：False=从右往左（传统），True=从左往右
     "locked": False,
     "force_topmost": True,     # 定时强制置顶，防止新窗口盖住歌词
     "visible": True,

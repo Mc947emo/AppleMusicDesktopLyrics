@@ -6,7 +6,13 @@
 
 **演示视频**：[B站 · AppleMusic桌面歌词](https://www.bilibili.com/video/BV1QjUHzDEdK/)
 
-当前版本：**R1.1.0**
+当前版本：**R1.1.11**
+
+> R1.1.11：
+> - 新增竖排歌词显示（右键歌词 → 歌词设置 → 竖排歌词，可选歌名在左/右）
+> - 新增竖排固定窗框与歌名列锚定，歌词列整块紧贴歌名列
+> - 支持竖排逐字弹跳、翻译与合唱/和声双槽同屏
+> - 修复竖排长句被裁切、同歌回跳进度后卡住、前奏吞第一句歌词问题
 
 > R1.1.0：
 > - 新增逐字跳动功能（按 Apple Music 实测复刻，R&B 长音跟随实际演唱时长）
@@ -31,6 +37,7 @@
 - **逐字卡拉 OK 高亮**：按真实字级时间戳从左到右平滑扫光，长音/转音按实际时长扫完（不再把长音截成 300ms 瞬间亮满），与 Apple Music 原生歌词填充进度一致；英文歌按单词点亮
 - **歌词逐字弹跳**：按 Apple Music 小窗逐帧实测复刻——当前句每个字/词开始唱时约 0.5 秒内上浮约 25% 字高、峰值放大到 1.17 倍再回落；拖长音 / 哼唱（R&B 转音等）保持峰值直到该字唱完再回落；唱完保持轻微放大上提（约 4%），整句不整体跳动；已唱、在唱、未唱分别高亮/扫光/灰色，下方保留翻译和下一句预告；可在「歌词设置 → 歌词逐字弹跳」关闭
 - **合唱双声部同屏**：优先读取 Apple Music 当前加载的官方 TTML（只读 AppleMusic.exe 进程内存，无需依赖第三方词库），两个演唱人时间重叠时同时显示两行歌词；背景和声（`x-bg`）也会作为第二行同步显示；官方内存 TTML 取不到时回退 AMLL TTML 词库，再回退 QQ QRC（自动剥离「男：/女：/合：」标注）
+- **竖排歌词**：在「歌词设置 → 竖排歌词」切换为竖写竖排，并可选择歌名在左/右；拉丁词与符号保持水平嵌在竖列中，逐字弹跳与翻译照常；固定窗框、恒定字号，歌名列固定锚定，歌词列整块紧贴歌名列，合唱/和声双槽同屏、不遮挡歌名
 - **间奏与结尾提示**：前奏 / 长间奏（≥1.5 秒）显示 Apple 风格 `• • •` 动效——三个圆点随间奏进度依次点亮并做呼吸脉冲（变亮、变大、向外散开再收回），下方仍预告下一句；临近最后一句唱完前会后台预取下一首歌，最后一句结束后显示「下一首歌：歌名 · 歌手」（队列最后一首时显示「已是最后一首」），不再一直停留在全亮的最后一句
 - **与 Apple Music 原生歌词同源的时钟**：只读挂接 Apple Music 播放引擎 `AMPLibraryAgent.exe` 中 CoreMedia 的 `CMTimebaseGetTime`，直接读内部 `CMTimebase` 播放位置（纳秒级 `value/timescale` + QPC 外推），不再受 SMTC 整秒量化误差影响
 - **自动兼容 / 回退**：
@@ -42,7 +49,7 @@
 - **分辨率 / 缩放变化自恢复**：监听屏幕几何与 DPI 变化，自动重排、校正位置并重建分层窗口表面；另有绘制看门狗，改分辨率/缩放导致停止重绘时自动恢复
 - **歌词悬浮窗交互**：
   - 左键拖动移动（位置记忆）；双击锁定/解锁（锁定后鼠标穿透）；Ctrl + 滚轮调字号
-  - 右键歌词或托盘红色「词」图标打开菜单：显示/隐藏、锁定、强制歌词置顶（防新窗口遮挡，默认开启）、显示翻译、显示歌名/歌手、**歌词设置**二级菜单（字号 +/−、歌词提前/延后 0.1 秒按歌单独记忆、当前歌偏移归零、歌词逐字弹跳）、重新搜索歌词、重置位置等
+  - 右键歌词或托盘红色「词」图标打开菜单：显示/隐藏、锁定、强制歌词置顶（防新窗口遮挡，默认开启）、显示翻译、显示歌名/歌手、**歌词设置**二级菜单（字号 +/−、歌词提前/延后 0.1 秒按歌单独记忆、当前歌偏移归零、歌词逐字弹跳、竖排歌词与竖排方向）、重新搜索歌词、重置位置等
 - **悬停迷你控制条**：解锁状态下鼠标进入歌词窗，底部浮现 ⏮ ⏸ ⏭ 小药丸，走系统 SMTC 控制 Apple Music；锁定时不出现
 - **隐藏 Apple Music 到后台**：托盘菜单一键把 Apple Music 主窗口藏起来（任务栏不再占位），音乐继续播放；隐藏后**左键单击托盘「词」图标**即可自动恢复，把 Apple Music 提到前台最上方（右键菜单「显示 Apple Music 窗口」也可恢复）；隐藏期间如果用户从任务栏固定图标 / 开始菜单 / 快捷方式重新打开 Apple Music，程序检测到激活用的临时 AppleMusic 进程后会自动恢复旧窗口并取消隐藏状态
 - **开机自启**：托盘菜单勾选即可（写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，无需管理员权限）
@@ -52,7 +59,7 @@
 
 ## 下载与使用
 
-1. 到本仓库 **Releases** 页面下载 `AppleMusicDesktopLyrics-T1.1.01.exe`（单文件，约 60 MB，免安装，不需要 Python；与本地构建的 `dist\AppleMusic桌面歌词T1.1.01.exe` 完全相同）
+1. 到本仓库 **Releases** 页面下载 `AppleMusicDesktopLyrics-R1.1.11.exe`（单文件，约 60 MB，免安装，不需要 Python；与本地构建的 `dist\AppleMusic桌面歌词R1.1.11.exe` 完全相同）
 2. 把 exe 放到**可写目录**（桌面、D 盘任意文件夹等；不要放 `Program Files`，否则设置和歌词缓存无法保存）
 3. 打开**微软商店版 Apple Music** 并登录，播放歌曲
 4. 双击 exe，托盘出现红色「词」图标，歌词窗出现在屏幕下方居中
@@ -68,6 +75,7 @@
 - 程序未做代码签名，Windows SmartScreen 可能显示「Windows 已保护你的电脑」→ 点「更多信息 → 仍要运行」
 - 本程序会向 Apple Music 的播放引擎进程写入一小段**只读时钟 hook**，部分杀毒软件可能因此误报/拦截；可将其加入信任。被拦截时程序会自动退回 SMTC 兼容模式，仍可正常显示歌词（精度略低）
 - 运行数据（`settings.json`、`app.log`、`lyrics/` 缓存）生成在 exe 同级的 `data` 目录
+- 单文件 exe 启动时会在系统临时目录解包；正常退出自动删除。程序启动时会自动清理**本应用**历史崩溃残留的解包目录（只删带本应用标记的 `_MEI*`，不动其它程序、不动正在使用的目录），避免堆满 C 盘
 
 ### 使用速查
 
@@ -116,13 +124,13 @@ python main.py
 build.bat
 ```
 
-关键参数：`--collect-all winrt --collect-all zhconv --collect-all capstone --collect-all comtypes`（PyWinRT 投影表、zhconv 词典、capstone 本地库、comtypes 的 UIAutomation 包装模块都是数据/二进制文件，漏了打包版会缺功能）；输出 `dist\AppleMusic桌面歌词T1.1.01.exe`。
+关键参数：`--collect-all winrt --collect-all zhconv --collect-all capstone --collect-all comtypes`（PyWinRT 投影表、zhconv 词典、capstone 本地库、comtypes 的 UIAutomation 包装模块都是数据/二进制文件，漏了打包版会缺功能）；输出 `dist\AppleMusic桌面歌词R1.1.11.exe`。
 
 ### 自测
 
 ```bat
-AppleMusic桌面歌词T1.1.01.exe --diag diag.txt        :: 自检 SMTC / zhconv / qrc_codec / capstone / 内部时钟 / 窗口控制 / UIAutomation / 开机自启
-AppleMusic桌面歌词T1.1.01.exe --snapshot out.png --delay 8   :: 运行 8 秒后把歌词窗渲染成 PNG 再退出
+AppleMusic桌面歌词R1.1.11.exe --diag diag.txt        :: 自检 SMTC / zhconv / qrc_codec / capstone / 内部时钟 / 窗口控制 / UIAutomation / 开机自启
+AppleMusic桌面歌词R1.1.11.exe --snapshot out.png --delay 8   :: 运行 8 秒后把歌词窗渲染成 PNG 再退出
 ```
 
 ---

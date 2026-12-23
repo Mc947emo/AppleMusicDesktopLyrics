@@ -351,6 +351,17 @@ class Controller(QObject):
         self.act_bounce = self.menu_lyrics_settings.addAction("歌词逐字弹跳")
         self.act_bounce.setCheckable(True)
         self.act_bounce.triggered.connect(self.toggle_line_bounce)
+        self.act_vertical = self.menu_lyrics_settings.addAction("竖排歌词")
+        self.act_vertical.setCheckable(True)
+        self.act_vertical.triggered.connect(self.toggle_vertical)
+        self.menu_vert_dir = QMenu("竖排方向", self.menu_lyrics_settings)
+        self.act_v_rtl = self.menu_vert_dir.addAction("从右往左（传统）")
+        self.act_v_rtl.setCheckable(True)
+        self.act_v_rtl.triggered.connect(lambda: self.set_vertical_dir(False))
+        self.act_v_ltr = self.menu_vert_dir.addAction("从左往右")
+        self.act_v_ltr.setCheckable(True)
+        self.act_v_ltr.triggered.connect(lambda: self.set_vertical_dir(True))
+        self.menu_lyrics_settings.addMenu(self.menu_vert_dir)
         m.addMenu(self.menu_lyrics_settings)
 
         m.addSeparator()
@@ -380,6 +391,9 @@ class Controller(QObject):
         self.act_trans.setChecked(bool(self.settings.get("show_translation", True)))
         self.act_header.setChecked(bool(self.settings.get("show_header", True)))
         self.act_bounce.setChecked(bool(self.settings.get("line_bounce", True)))
+        self.act_vertical.setChecked(bool(self.settings.get("vertical", False)))
+        self.act_v_rtl.setChecked(not bool(self.settings.get("vertical_ltr", False)))
+        self.act_v_ltr.setChecked(bool(self.settings.get("vertical_ltr", False)))
         self.act_autostart.setChecked(autostart.is_enabled())
         try:
             hwnd = amwindow.find_main_window()
@@ -461,6 +475,10 @@ class Controller(QObject):
         if self._next_requested_key == key or self._next_request_key not in (None, key):
             return
         if not self.window.should_prefetch_next():
+            return
+        # 切歌瞬间 SMTC 时长可能为 0（glitch）：此时 WinUI/UIA 树不稳定，
+        # 不做队列 Toggle 读取，避免干扰 Apple Music 导致其崩溃/下一首读空
+        if self.window.duration_ms() <= 0:
             return
         if time.monotonic() < getattr(self, "_next_retry_at", 0.0):
             return
@@ -604,6 +622,17 @@ class Controller(QObject):
     def toggle_line_bounce(self, checked):
         self.settings["line_bounce"] = bool(checked)
         self.persist()
+        self.window.update()
+
+    def toggle_vertical(self, checked):
+        self.settings["vertical"] = bool(checked)
+        self.persist()
+        self.window.relayout()
+
+    def set_vertical_dir(self, ltr: bool):
+        self.settings["vertical_ltr"] = bool(ltr)
+        self.persist()
+        self.sync_menu()
         self.window.update()
 
     def on_control_clicked(self, cmd: str):
@@ -827,6 +856,61 @@ def run_diag(out_path: str) -> None:
         pass
 
 
+def _clean_stale_runtime():
+    """清理本应用历史崩溃/强杀残留的单文件解包目录，避免堆满系统盘。
+    安全约束：只删带本应用 marker 的 _MEI* 目录；跳过当前 _MEIPASS；
+    只删 mtime 早于 30 分钟的；先独占改名隔离再删（改名失败=有人占用，跳过）；结果写日志。"""
+    import os
+    import shutil
+    import tempfile
+    import time as _t
+    marker = "runtime_owner.marker"
+    cur = getattr(sys, "_MEIPASS", None)
+    cur = os.path.normcase(os.path.abspath(cur)) if cur else None
+    now = _t.time()
+    removed = skipped = 0
+    roots = [tempfile.gettempdir()]
+    base = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+    roots.append(os.path.join(base, ".runtime"))   # 旧版写死解包目录残留
+    for root in roots:
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for name in names:
+            if not name.startswith("_MEI"):
+                continue
+            path = os.path.join(root, name)
+            if not os.path.isdir(path):
+                continue
+            if cur and os.path.normcase(os.path.abspath(path)) == cur:
+                skipped += 1
+                continue
+            if not os.path.isfile(os.path.join(path, marker)):
+                skipped += 1   # 非本应用（其它 PyInstaller 程序），不动
+                continue
+            try:
+                if now - os.path.getmtime(path) < 1800:
+                    skipped += 1   # 太新鲜，可能是活跃/刚启动实例
+                    continue
+            except OSError:
+                skipped += 1
+                continue
+            iso = path + ".deleting%d" % os.getpid()
+            try:
+                os.rename(path, iso)   # 独占改名成功才认为无人占用
+            except OSError:
+                skipped += 1
+                continue
+            try:
+                shutil.rmtree(iso)
+                removed += 1
+            except OSError:
+                logging.warning("清理残留解包目录失败（保留隔离名）：%s", iso)
+                skipped += 1
+    logging.info("清理历史解包残留：删除 %d 个，跳过 %d 个", removed, skipped)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--snapshot", default=None)
@@ -841,6 +925,7 @@ def main() -> int:
     if acquire_single_instance() is None:
         logging.info("已有实例在运行，本次启动退出")
         return 0
+    threading.Thread(target=_clean_stale_runtime, daemon=True).start()
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)

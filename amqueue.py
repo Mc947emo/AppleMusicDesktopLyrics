@@ -115,11 +115,27 @@ def _read_next_song(uia, UIA, hwnd):
     if btn is None:
         return {"ok": False, "error": "queue_button_not_found"}
 
-    try:
-        unk = btn.GetCurrentPattern(UIA.UIA_TogglePatternId)
-        tp = unk.QueryInterface(UIA.IUIAutomationTogglePattern)
-    except Exception as e:
-        return {"ok": False, "error": "toggle_pattern_unavailable: %r" % (e,)}
+    tp = None
+    last_err = None
+    for _ in range(6):
+        try:
+            unk = btn.GetCurrentPattern(UIA.UIA_TogglePatternId)
+            tp = unk.QueryInterface(UIA.IUIAutomationTogglePattern)
+            break
+        except Exception as e:
+            last_err = e
+            tp = None
+            # NULL COM / 元素失效：重新从窗口取根与按钮再试（窗口刚恢复可见时 UIA 树可能滞后）
+            try:
+                root = uia.ElementFromHandle(hwnd)
+                btn = root.FindFirst(UIA.TreeScope_Descendants, cond_btn)
+            except Exception:
+                btn = None
+            if btn is None:
+                break
+            time.sleep(0.05)
+    if tp is None:
+        return {"ok": False, "error": "toggle_pattern_unavailable: %r" % (last_err,)}
 
     on_state = getattr(UIA, "ToggleState_On", 1)
     was_open = _first_value(tp.CurrentToggleState) == on_state

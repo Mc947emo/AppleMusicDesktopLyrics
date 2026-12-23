@@ -49,7 +49,7 @@ MODE_TEXT = {
 }
 
 # 前奏/间奏超过这个时长就显示 •••，避免句间 0.3s 的换气空隙也闪出间奏符号
-INTERLUDE_GAP_MS = 1500.0
+INTERLUDE_GAP_MS = 3000.0    # 句间空隙≥3s 才显示 •••（对齐 AM 观感：换气/短拖尾不误出）；前奏不受阈值限制
 # 逐字弹跳（按 Apple Music 小窗逐帧录屏实测复刻）：
 # 短字（≤310ms）开唱后约 0.5s 内完成一次上浮放大：约 0.27s 到顶，随后平滑回落落定；
 # 拖长音（R&B 哼唱等）顶点保持到该字真正唱完，再沿 190ms 曲线回落；
@@ -67,6 +67,11 @@ MAX_WORD_HOLD_MS = 6000.0  # 脏时间戳保护：单字峰值保持上限（正
 # 词间距：弹跳放大以槽中心为锚点、槽宽=advance×缩放，字形不越槽故不会压邻字；
 # 词与词之间另留小间距（Apple 面板词间亦有空隙），相邻已有空白时不叠加。
 WORD_GAP_RATIO = 0.16      # 词与词之间的间距 = 字号 × 该比例
+# 竖排（竖写）模式：列从右往左、字从上往下；槽高=字高×缩放，字形居中于槽不压邻字。
+VERT_COL_GAP_RATIO = 0.42  # 列与列之间的间距 = 字号 × 该比例
+VERT_CELL_GAP_RATIO = 0.10  # 竖排字与字最小垂直间距（预留描边外扩，防视觉重叠）
+VERT_MARGIN = 18.0         # 竖排窗口四周留白
+VERT_FACTOR = 1.0 + WORD_SUNG_SCALE + WORD_BOUNCE_SCALE   # 竖排槽位预留峰值缩放
 # 内部时钟交叉校验：与 SMTC 估算偏差超过 DIVERGE 判为锁错时间基（回退 SMTC），
 # 偏差收敛到 RECONVERGE 以内再恢复内部时钟。SMTC 轮询约 1s，阈值留足余量。
 CLOCK_DIVERGE_MS = 3000.0
@@ -127,7 +132,6 @@ class LyricsWindow(QWidget):
         # bg=True 为背景和声；agent/role 标记合唱声部；时间重叠时同时显示两行
         self._lines: list[dict] = []
         self._times: list[int] = []
-        self._has_overlap = False
         # 下一首歌信息（最后一句唱完后显示）：_next_none=True 表示队列已没有下一首
         self._next_title = ""
         self._next_artist = ""
@@ -361,21 +365,40 @@ class LyricsWindow(QWidget):
     def _calc_size(self):
         scr = self.screen() or QApplication.primaryScreen()
         avail = scr.availableGeometry()
-        w = max(640, min(1400, avail.width() - 160))
         fs = self._fs()
+        if self.settings.get("vertical", False):
+            # 固定窗框：按整首歌最大列需求一次定框（恒定字号不缩放），歌内不跳；
+            # 切歌/歌名/开关歌名或翻译/屏幕/字号变化时重新定框。高度口径与绘制统一用 h0。
+            h0 = int(max(120.0, avail.height() - VERT_MARGIN * 2 - 40) + VERT_MARGIN * 2)
+            h0 = max(160, min(h0, avail.height() - 40))
+            key = (avail.width(), avail.height(), fs, id(self._lines),
+                   bool(self.settings.get("show_header", True)),
+                   bool(self.settings.get("show_translation", True)),
+                   self._title, self._artist)
+            if getattr(self, "_v_fix_key", None) != key:
+                self._v_fix_key = key
+                w0 = self._vert_song_max_width(fs, h0)
+                # 窗框不得小于"当前实际列宽+歌名列"，否则裁剪盖会把整列裁丢
+                cols, cg = self._vert_columns(fs, h0, with_header=False)
+                hc = self._vert_header_col()
+                hw = hc["width"] if hc else 0.0
+                need = (sum(c["width"] for c in cols) + cg * max(0, len(cols) - 1)
+                        + hw + (cg if hc and cols else 0.0) + VERT_MARGIN * 2)
+                w0 = max(w0, need)
+                self._v_fix_w = max(120, min(w0, avail.width() - 40))
+                self._v_fix_h = h0
+            return self._v_fix_w, self._v_fix_h
+        w = max(640, min(1400, avail.width() - 160))
         cur_h = int(fs * 1.42)
         trans_h = int(fs * 0.50 * 1.5)
-        next_h = int(fs * 0.62 * 1.42)
         gap1 = int(fs * 0.24)
-        gap2 = int(fs * 0.26)
+        mid_gap = max(4, int(fs * 0.14))
         header_block = 0
         if self.settings.get("show_header", True):
             hdr_px = max(13, int(fs * 0.50))
             header_block = int(hdr_px * 1.5) + int(fs * 0.22)
-        h = 26 + header_block + cur_h + gap1 + trans_h + gap2 + next_h + 26
-        if self._has_overlap:
-            # 合唱/背景和声歌曲：预留第二个活动行（及可能的翻译）的高度，重叠时同屏显示两行
-            h += cur_h + gap1 + trans_h
+        # 双槽常驻：固定预留两行（各含翻译），第二行出现/消失不改变窗高
+        h = 26 + header_block + 2 * (cur_h + gap1 + trans_h) + mid_gap + 26
         return w, h
 
     def _relayout(self):
@@ -513,7 +536,6 @@ class LyricsWindow(QWidget):
     def set_loading(self):
         self._lines = []
         self._times = []
-        self._has_overlap = False
         self._mode = "loading"
         self._relayout()
         self.update()
@@ -597,39 +619,24 @@ class LyricsWindow(QWidget):
                 ln["e"] = nxt_t if nxt_t > ln["t"] else ln["t"] + 4000
         return out
 
-    @staticmethod
-    def _compute_overlap(lines: list[dict]) -> bool:
-        """是否存在时间重叠（合唱双声部/背景和声），用于决定是否预留第二行高度。"""
-        latest_end = -1
-        for ln in lines:
-            if ln["t"] < latest_end - 50:
-                return True
-            if ln["e"] > latest_end:
-                latest_end = ln["e"]
-        return False
-
     def set_lyrics(self, data):
         if not isinstance(data, dict) or data.get("error"):
             self._lines = []
             self._times = []
-            self._has_overlap = False
             self._mode = "error"
         elif data.get("lines"):
             lines = self._normalize_lines(data["lines"])
             if lines:
                 self._lines = lines
                 self._times = [x["t"] for x in lines]
-                self._has_overlap = self._compute_overlap(lines)
                 self._mode = "ready"
             else:
                 self._lines = []
                 self._times = []
-                self._has_overlap = False
                 self._mode = "notfound"
         else:
             self._lines = []
             self._times = []
-            self._has_overlap = False
             self._mode = "notfound"
         self._last_paint_t = time.monotonic()
         self._relayout()
@@ -645,7 +652,6 @@ class LyricsWindow(QWidget):
                 self._album = ""
                 self._lines = []
                 self._times = []
-                self._has_overlap = False
                 self.clear_next_song()
                 self._mode = "idle"
                 self._relayout()
@@ -667,7 +673,6 @@ class LyricsWindow(QWidget):
                 self._album = ""
                 self._lines = []
                 self._times = []
-                self._has_overlap = False
                 self.clear_next_song()
                 self._mode = "idle"
                 self._relayout()
@@ -688,7 +693,6 @@ class LyricsWindow(QWidget):
             self._clk_good_since = None
             self._lines = []
             self._times = []
-            self._has_overlap = False
             self.clear_next_song()
             self._mode = "loading"
             self._last_paint_t = time.monotonic()
@@ -1191,8 +1195,8 @@ class LyricsWindow(QWidget):
                 if ln["e"] <= pos_ms and (prev_end is None or ln["e"] > prev_end):
                     prev_end = ln["e"]
             gap_ms = next_line["t"] - (prev_end if prev_end is not None else 0)
-            if gap_ms >= INTERLUDE_GAP_MS:
-                # 前奏 / 间奏：显示带动效的 •••，下面仍预告即将唱到的下一句
+            if prev_end is None or gap_ms >= INTERLUDE_GAP_MS:
+                # 前奏 / 长间奏：显示带动效的 •••，下面仍预告即将唱到的下一句
                 gap_start = prev_end if prev_end is not None else 0.0
                 return [self._placeholder_line("interlude", gap_start, next_line["t"])], next_line
             # 句间短空隙：把下一句作为未高亮的当前行提示（下一行预览再取它后面一句）
@@ -1205,6 +1209,371 @@ class LyricsWindow(QWidget):
                 break
         return active, nxt
 
+    # ------------------------------------------------------------ 竖排（竖写）模式
+
+    def _vert_cells_from_words(self, words, font, fm):
+        """逐字单元转竖排 cell：全部直立不旋转；中文单字逐字竖读，
+        拉丁词/符号作为水平小段嵌在竖列里（縦中横），槽高=一行字高。"""
+        cells = []
+        for ws, we, txt, adv, gap in self._word_metrics(words, font):
+            t = txt.rstrip()
+            if not t.strip():
+                if cells:
+                    cells[-1]["gap"] += gap
+                continue
+            cells.append({"text": t, "ws": ws, "we": we, "upright": True,
+                          "base": fm.height(), "gap": max(gap, font.pixelSize() * VERT_CELL_GAP_RATIO),
+                          "timed": True})
+        return cells
+
+    def _vert_cells_plain(self, text, font, fm):
+        """纯文本竖排 cell：中文逐字直立；拉丁/数字整词作为水平小段（縦中横），
+        换列时以 cell 为单位，不会把英文单词拦腰截断。"""
+        cells = []
+
+        def flush(buf):
+            if buf:
+                cells.append({"text": buf, "ws": 0, "we": 0, "upright": True,
+                              "base": fm.height(), "gap": font.pixelSize() * VERT_CELL_GAP_RATIO,
+                              "timed": False})
+
+        buf = ""
+        for ch in text:
+            if ch.isspace():
+                flush(buf)
+                buf = ""
+                if cells:
+                    cells[-1]["gap"] += fm.horizontalAdvance(ch)
+                continue
+            if _is_cjk_cp(ord(ch)):
+                flush(buf)
+                buf = ""
+                cells.append({"text": ch, "ws": 0, "we": 0, "upright": True,
+                              "base": fm.height(), "gap": font.pixelSize() * VERT_CELL_GAP_RATIO,
+                              "timed": False})
+            else:
+                buf += ch
+        flush(buf)
+        return cells
+
+    def _vert_block_width(self, cells, fm, h, gap):
+        """单行（歌词或翻译）按可用高度换列后的总宽。"""
+        if not cells:
+            return 0.0
+        colw = max(fm.horizontalAdvance(c["text"]) for c in cells) * VERT_FACTOR
+        max_col_h = max(120.0, h - VERT_MARGIN * 2 - 40)
+        n, cur = 1, 0.0
+        for c in cells:
+            ch = c["base"] * VERT_FACTOR + c["gap"]
+            if cur and cur + ch > max_col_h:
+                n += 1
+                cur = 0.0
+            cur += ch
+        return n * colw + (n - 1) * gap
+
+    def _vert_song_max_width(self, fs, h):
+        """整首歌最大同时显示宽度：最宽两行(各含翻译)+歌名列，一次定框避免歌内裁切/跳动。"""
+        gap = fs * VERT_COL_GAP_RATIO
+        show_trans = bool(self.settings.get("show_translation", True))
+        trans_px = max(14, int(fs * 0.48))
+        f = QFont(FONT_FAMILY); f.setPixelSize(int(fs)); f.setWeight(QFont.Weight.Bold)
+        fm = QFontMetricsF(f)
+        tf = QFont(FONT_FAMILY); tf.setPixelSize(int(trans_px)); tf.setWeight(QFont.Weight.DemiBold)
+        tm = QFontMetricsF(tf)
+        blocks = []
+        for ln in self._lines:
+            words = ln.get("w")
+            cells = (self._vert_cells_from_words(words, f, fm) if words
+                     else self._vert_cells_plain(ln["text"] or "♪", f, fm))
+            w = self._vert_block_width(cells, fm, h, gap)
+            tr = ln.get("tr") if show_trans else ""
+            if tr:
+                tc = self._vert_cells_plain(tr, tf, tm)
+                w += gap + self._vert_block_width(tc, tm, h, gap)
+            blocks.append(w)
+        blocks.sort(reverse=True)
+        top2 = sum(blocks[:2]) + (gap if len(blocks) > 1 else 0.0)
+        hc = self._vert_header_col()
+        hdr_w = hc["width"] if hc else 0.0
+        return int(VERT_MARGIN * 2 + hdr_w + (gap if hc else 0.0) + top2)
+
+    def _duet_items(self, pos_ms):
+        """横竖排共用的双槽取行：返回 [(line, pending)]，最多两行。
+        主槽=主唱、副槽=和声/第二声部(钉位)或下一句预览；长间奏主槽•••+副槽第一句预览。"""
+        lines = self._lines
+        true_active = [i for i, ln in enumerate(lines) if ln["t"] <= pos_ms < ln["e"]]
+        slots = self._vert_slots(pos_ms)
+        items = [(lines[sl["idx"]], sl["pending"]) for sl in slots if sl is not None]
+        if not true_active:
+            rows, nxt_line = self._pick_rows(pos_ms)
+            if rows and rows[0].get("placeholder") == "interlude":
+                # 副槽预览=时间上最先到来的一句（含 bg），不固定取 slot0
+                if nxt_line is not None:
+                    pre = [(nxt_line, True)]
+                elif slots[0] is not None:
+                    pre = [(lines[slots[0]["idx"]], slots[0]["pending"])]
+                else:
+                    pre = []
+                items = [(rows[0], False)] + pre
+            elif not items:
+                items = [(ln, False) for ln in rows]
+        return items
+
+    def _vert_slots(self, pos_ms):
+        """竖排常驻双槽（按声部角色）：槽0=主槽（歌名列对侧）只放主唱声部；
+        槽1=副槽：第二声部（和声/合唱，钉住直到唱完），否则=下一句预览（同字号）。
+        活跃第二声部可顶掉副槽预览；主唱推进不会把钉住的和声顶到主槽。
+        不做同文本去重（和声/echo 常与主唱同词，必须显示）。切歌/同歌回跳 seek 重置。"""
+        lines = self._lines
+        if getattr(self, "_vslots_src", None) is not lines:
+            self._vslots = [None, None]
+            self._vslots_src = lines
+            self._v_last_pos = None
+        slots = self._vslots
+        if not lines:
+            return slots
+        # 同歌回跳 seek：槽里旧行在新位置还没唱完、不会自然让位 → 重置否则卡死
+        last = getattr(self, "_v_last_pos", None)
+        self._v_last_pos = pos_ms
+        if last is not None and pos_ms < last - 250:
+            slots = self._vslots = [None, None]
+        active = [i for i, ln in enumerate(lines) if ln["t"] <= pos_ms < ln["e"]]
+        active = active[-2:]   # 回滚 DS 修复前语义：最多两声部同屏
+
+        def alive(sl):
+            return sl is not None and pos_ms < lines[sl["idx"]]["e"]
+
+        s1 = slots[1]
+        pinned1 = s1["idx"] if (alive(s1) and s1.get("pin")) else None
+        # 主槽=最早开唱的主唱句；没有主唱在唱时粘尾音/预览下一主唱句；绝不把 bg 升主槽
+        act_main = [i for i in active if not lines[i]["bg"] and i != pinned1]
+        s0 = slots[0]
+        if act_main:
+            pick = min(act_main, key=lambda i: lines[i]["t"])
+            if s0 is None or s0["idx"] != pick:
+                slots[0] = {"idx": pick, "pending": False, "pin": False}
+        elif not (alive(s0) and not lines[s0["idx"]]["bg"]):
+            pick = None
+            for i, ln in enumerate(lines):
+                if ln["t"] > pos_ms and not ln["bg"] and i != pinned1:
+                    pick = i
+                    break
+            slots[0] = ({"idx": pick, "pending": pos_ms < lines[pick]["t"], "pin": False}
+                        if pick is not None else None)
+        i0 = slots[0]["idx"] if slots[0] is not None else None
+        # 副槽：和声(bg)优先级最高，可顶掉已钉位的正常歌词预览/主唱；否则钉住第二声部；否则预览
+        second = [i for i in active if i != i0]
+        bg_sec = [i for i in second if lines[i]["bg"]]
+        s1 = slots[1]
+        if bg_sec:
+            j = max(bg_sec, key=lambda i: lines[i]["t"])
+            if s1 is None or s1["idx"] != j:
+                slots[1] = {"idx": j, "pending": False, "pin": True}
+        elif alive(s1) and s1["idx"] != i0 and (s1["idx"] in second or s1.get("pin")):
+            if s1["idx"] in second:
+                s1["pin"] = True
+        elif second:
+            j = max(second, key=lambda i: lines[i]["t"])
+            slots[1] = {"idx": j, "pending": False, "pin": True}
+        else:
+            pre = None
+            if i0 is not None:
+                for i, ln in enumerate(lines):
+                    if ln["t"] > pos_ms and i != i0:
+                        pre = i
+                        break
+            slots[1] = ({"idx": pre, "pending": pos_ms < lines[pre]["t"], "pin": False}
+                        if pre is not None else None)
+        for sl in slots:
+            if sl is not None:
+                sl["pending"] = pos_ms < lines[sl["idx"]]["t"]
+        return slots
+
+    def _vert_columns(self, fs, avail_h, with_header=True):
+        """竖排列布局（阅读顺序：右→左）。每列 cell 自上而下；超长自动换列。
+        返回 (columns, col_gap)；column.width/height 已预留弹跳峰值缩放。"""
+        factor = VERT_FACTOR
+        col_gap = fs * VERT_COL_GAP_RATIO
+        max_col_h = max(120.0, avail_h - VERT_MARGIN * 2 - 40)
+        cols = []
+
+        def add_col(cells, font, fm, kind, color, stroke, outline, hilite=None):
+            if not cells:
+                return
+            groups, cur, h = [], [], 0.0
+            for c in cells:
+                ch_h = c["base"] * factor + c["gap"]
+                if cur and h + ch_h > max_col_h:
+                    groups.append(cur)
+                    cur, h = [], 0.0
+                cur.append(c)
+                h += ch_h
+            if cur:
+                groups.append(cur)
+            for g in groups:
+                width = max(fm.horizontalAdvance(c["text"]) for c in g) * factor
+                height = sum(c["base"] * factor + c["gap"] for c in g)
+                cols.append({"cells": g, "font": font, "fm": fm, "kind": kind, "color": color,
+                             "stroke": stroke, "outline": outline, "hilite": hilite,
+                             "width": width, "height": height})
+
+        def mkfont(px, weight):
+            cache = getattr(self, "_v_font_cache", None)
+            if cache is None:
+                cache = self._v_font_cache = {}
+            key = (int(px), weight)
+            hit = cache.get(key)
+            if hit is not None:
+                return hit
+            f = QFont(FONT_FAMILY)
+            f.setPixelSize(int(px))
+            f.setWeight(weight)
+            out = (f, QFontMetricsF(f))
+            if len(cache) > 256:
+                cache.clear()
+            cache[key] = out
+            return out
+
+        show_header = bool(self.settings.get("show_header", True))
+        hdr_px = max(13, int(fs * 0.50))
+        if self._mode != "ready":
+            text = MODE_TEXT.get(self._mode, "♪")
+            if self._mode == "notfound" and self._title:
+                text = f"♪ 暂无歌词 · {self._title}"
+            f, fm = mkfont(max(16, int(fs * 0.60)), QFont.Weight.DemiBold)
+            add_col(self._vert_cells_plain(text, f, fm), f, fm, "mode", C_DIM,
+                    max(3.0, fs * 0.075), 185)
+        else:
+            pos = self._pos_ms()
+            show_trans = bool(self.settings.get("show_translation", True))
+            trans_px = max(14, int(fs * 0.48))
+            lines = self._lines
+            items = self._duet_items(pos)
+            for ln, pending in items:
+                if ln.get("placeholder"):
+                    kind = ln["placeholder"]
+                    ph_px = max(18, int(fs * (1.18 if kind == "interlude" else 0.72)))
+                    f, fm = mkfont(ph_px, QFont.Weight.Bold)
+                    txt = ln["text"].replace(" ", "") if kind == "interlude" else ln["text"]
+                    add_col(self._vert_cells_plain(txt, f, fm), f, fm, "placeholder", C_DIM,
+                            max(2.6, fs * 0.07), 175)
+                    continue
+                words = ln.get("w")
+                f, fm = mkfont(fs, QFont.Weight.Bold)   # 未唱与在唱同字号
+                if words:
+                    cells = self._vert_cells_from_words(words, f, fm)
+                else:
+                    cells = self._vert_cells_plain(ln["text"] or "♪", f, fm)
+                if pending:
+                    for c in cells:
+                        c["timed"] = False
+                    add_col(cells, f, fm, "cur", C_NEXT, max(3.0, fs * 0.13), 205, None)
+                else:
+                    add_col(cells, f, fm, "cur", C_BASE, max(3.0, fs * 0.13), 205, C_HILITE)
+                tr = ln["tr"] if show_trans else ""
+                if tr:
+                    tf, tm = mkfont(trans_px, QFont.Weight.DemiBold)
+                    add_col(self._vert_cells_plain(tr, tf, tm), tf, tm, "trans", C_TRANS,
+                            max(2.5, fs * 0.085), 170)
+        if with_header and show_header:
+            hc = self._vert_header_col()
+            if hc:
+                cols.append(hc)
+        return cols, col_gap
+
+    def _vert_header_col(self):
+        """歌名·歌手列：固定字号、作为位置锚点（不随歌词缩放/移动）。"""
+        if not self.settings.get("show_header", True):
+            return None
+        ht = self._header_text()
+        if not ht:
+            return None
+        hdr_px = max(13, int(self._fs() * 0.50))
+        hf = QFont(FONT_FAMILY)
+        hf.setPixelSize(int(hdr_px))
+        hf.setWeight(QFont.Weight.DemiBold)
+        hm = QFontMetricsF(hf)
+        cells = self._vert_cells_plain(ht, hf, hm)
+        if not cells:
+            return None
+        width = max(hm.horizontalAdvance(c["text"]) for c in cells) * VERT_FACTOR
+        height = sum(c["base"] * VERT_FACTOR + c["gap"] for c in cells)
+        return {"cells": cells, "font": hf, "fm": hm, "kind": "header", "color": C_HEADER,
+                "stroke": max(2.2, hdr_px * 0.10), "outline": 165, "hilite": None,
+                "width": width, "height": height}
+
+    def _draw_vert_col(self, p, col, cx, pos, bounce):
+        y = VERT_MARGIN
+        font = col["font"]
+        for c in col["cells"]:
+            scale, wprog, wave = 1.0, 0.0, 0.0
+            if col["kind"] == "cur" and c["timed"]:
+                ws, we = c["ws"], c["we"]
+                age = pos - ws
+                wave = self._word_bounce_wave(age, we - ws) if bounce else 0.0
+                if we > ws:
+                    wprog = 1.0 if pos >= we else (max(0.0, min(1.0, age / float(we - ws))) if pos > ws else 0.0)
+                elif pos >= ws:
+                    wprog = max(0.0, min(1.0, age / WORD_LONG_HOLD_MIN_MS))
+                scale = 1.0 + WORD_SUNG_SCALE * wprog + WORD_BOUNCE_SCALE * wave
+            slot = c["base"] * scale
+            cy = y + slot / 2.0
+            wpad, tw, th, pm_base, pm_hi = self._text_art(
+                c["text"], font, col["stroke"], col["outline"], col["color"], col["hilite"])
+            p.save()
+            p.translate(cx, cy)
+            p.scale(scale, scale)
+            p.drawPixmap(QPointF(-tw / 2.0 - wpad, -th / 2.0 - wpad), pm_base)
+            if col["hilite"] is not None and c["timed"] and pm_hi is not None:
+                ws, we = c["ws"], c["we"]
+                if pos >= we:
+                    p.drawPixmap(QPointF(-tw / 2.0 - wpad, -th / 2.0 - wpad), pm_hi)
+                elif pos > ws:
+                    dur = we - ws
+                    pr = 1.0 if dur <= 0 else max(0.0, min(1.0, (pos - ws) / float(dur)))
+                    if pr > 0.0:
+                        p.save()
+                        p.setClipRect(QRectF(-tw / 2.0 - 4.0, -th / 2.0 - wpad,
+                                             4.0 + tw * pr, th + wpad * 2.0),
+                                      Qt.ClipOperation.IntersectClip)
+                        p.drawPixmap(QPointF(-tw / 2.0 - wpad, -th / 2.0 - wpad), pm_hi)
+                        p.restore()
+            p.restore()
+            y += slot + c["gap"]
+
+    def _paint_vertical(self, p: QPainter, w: float, h: float, fs: int):
+        pos = self._pos_ms()
+        bounce = bool(self.settings.get("line_bounce", True))
+        ltr = bool(self.settings.get("vertical_ltr", False))
+        cols, col_gap = self._vert_columns(fs, h, with_header=False)
+        hc = self._vert_header_col()
+        # 歌名列锚定在固定边（RTL=左 / LTR=右），位置永不随歌词变化
+        if hc:
+            hx = (w - VERT_MARGIN - hc["width"] / 2.0) if ltr else (VERT_MARGIN + hc["width"] / 2.0)
+            self._draw_vert_col(p, hc, hx, pos, False)
+        # 歌词列整块紧贴歌名列（列序不变：越靠歌名=时间越晚），空余留在最外侧；
+        # 无歌名列时仍从对侧边打包。歌名列是"盖"：歌词裁剪到歌名列之外，绝不越过/叠在歌名上
+        if hc:
+            if ltr:
+                clip = QRectF(0, 0, max(0.0, w - VERT_MARGIN - hc["width"] - col_gap), h)
+            else:
+                x0 = VERT_MARGIN + hc["width"] + col_gap
+                clip = QRectF(x0, 0, max(0.0, w - x0), h)
+            p.save()
+            p.setClipRect(clip)
+        total = sum(c["width"] for c in cols) + col_gap * max(0, len(cols) - 1)
+        if ltr:
+            x = (w - VERT_MARGIN - hc["width"] - col_gap - total) if hc else VERT_MARGIN
+        else:
+            x = (VERT_MARGIN + hc["width"] + col_gap + total) if hc else (w - VERT_MARGIN)
+        for col in cols:
+            cw = col["width"]
+            cx = (x + cw / 2.0) if ltr else (x - cw / 2.0)
+            x += (cw + col_gap) if ltr else -(cw + col_gap)
+            self._draw_vert_col(p, col, cx, pos, bounce)
+        if hc:
+            p.restore()
+
     def paintEvent(self, ev):
         self._last_paint_t = time.monotonic()
         p = QPainter(self)
@@ -1214,6 +1583,11 @@ class LyricsWindow(QWidget):
         fs = self._fs()
         cx = w / 2.0
         max_w = w - 56
+
+        if self.settings.get("vertical", False):
+            self._paint_vertical(p, w, h, fs)
+            self._draw_controls_if_hover(p)
+            return
 
         # 顶部常驻「歌名 · 歌手」
         show_header = bool(self.settings.get("show_header", True))
@@ -1244,18 +1618,16 @@ class LyricsWindow(QWidget):
 
         lines = self._lines
         pos = self._pos_ms()
-        active, nxt = self._pick_rows(pos)
+        items = self._duet_items(pos)
         show_trans = bool(self.settings.get("show_translation", True))
         bounce = bool(self.settings.get("line_bounce", True))
         trans_px = max(14, int(fs * 0.48))
-        next_px = max(14, int(fs * 0.60))
         mid_gap = max(4, int(fs * 0.14))
         gap_trans = int(fs * 0.24)
-        gap_next = int(fs * 0.26)
 
-        # 行布局：每项 (kind, payload, height)
+        # 行布局：每项 (kind, payload, height)；双槽模型与竖排一致
         layout = []
-        for ai, ln in enumerate(active):
+        for ai, (ln, pending) in enumerate(items):
             if ln.get("placeholder"):
                 kind = ln["placeholder"]
                 ph_px = max(18, int(fs * (1.18 if kind == "interlude" else 0.72)))
@@ -1270,28 +1642,16 @@ class LyricsWindow(QWidget):
                 text, font, fm = self._fit_font(full, fs, QFont.Weight.Bold, max_w)
             if ai > 0:
                 layout.append(("gap", None, mid_gap))
-            layout.append(("cur", {"ln": ln, "text": text, "full": full, "font": font, "fm": fm}, fm.height()))
+            layout.append(("cur", {"ln": ln, "text": text, "full": full, "font": font, "fm": fm,
+                                   "pending": pending}, fm.height()))
             tr = ln["tr"] if show_trans else ""
             if tr:
                 trt, trf, trm = self._fit_font(tr, trans_px, QFont.Weight.DemiBold, max_w)
                 layout.append(("gap", None, gap_trans))
                 layout.append(("trans", {"text": trt, "font": trf, "fm": trm}, trm.height()))
 
-        # 双声部同时在唱时不显示下一行预览，避免三行挤在一起；单行时保持下一行预览
-        if len(active) == 1 and nxt is not None:
-            ntext = ("".join(w[2] for w in nxt["w"]) if nxt.get("w") else nxt["text"]) or ""
-            if ntext:
-                nt, nf, nfm = self._fit_font(ntext, next_px, QFont.Weight.DemiBold, max_w)
-                layout.append(("gap", None, gap_next))
-                layout.append(("next", {"text": nt, "font": nf, "fm": nfm}, nfm.height()))
-
-        body_h = sum(item[2] for item in layout)
-        total = head_block + body_h
-        if self._has_overlap:
-            # 有双声部/背景和声的歌：顶部固定起排，第二行出现或消失时当前行不会上下跳动
-            y = 16.0
-        else:
-            y = max(6.0, (h - total) / 2.0)
+        # 双槽常驻：顶部固定起排，第二行出现/消失时当前行不上下跳
+        y = 16.0
 
         if hdr_text is not None:
             self._draw_text(p, hdr_text, hdr_font, cx, y, C_HEADER,
@@ -1304,6 +1664,12 @@ class LyricsWindow(QWidget):
                 continue
             if kind == "cur":
                 ln = payload["ln"]
+                if payload.get("pending"):
+                    # 未唱预览：与竖排一致，同字号灰色、不扫光
+                    self._draw_text(p, payload["text"], payload["font"], cx, y, C_NEXT,
+                                    stroke=max(3.0, fs * 0.13), outline_alpha=205)
+                    y += hh
+                    continue
                 progress = 0.0
                 if ln["e"] > ln["t"]:
                     progress = max(0.0, min(1.0, (pos - ln["t"]) / float(ln["e"] - ln["t"])))
@@ -1330,9 +1696,6 @@ class LyricsWindow(QWidget):
             elif kind == "trans":
                 self._draw_text(p, payload["text"], payload["font"], cx, y, C_TRANS,
                                 stroke=max(2.5, fs * 0.085), outline_alpha=170)
-            else:
-                self._draw_text(p, payload["text"], payload["font"], cx, y, C_NEXT,
-                                stroke=max(2.5, next_px * 0.12), outline_alpha=175)
             y += hh
         self._draw_controls_if_hover(p)
 
