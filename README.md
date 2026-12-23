@@ -4,7 +4,7 @@
 
 > 非官方项目，与 Apple 公司无关，仅供个人学习与交流；请支持正版 Apple Music。
 
-**演示视频**：[B站 · AppleMusic桌面歌词](https://www.bilibili.com/video/BV1QjUHzDEdK/)
+**演示视频**：[B站 · AppleMusic桌面歌词](https://www.bilibili.com/video/BV1AkUUzUEQY/)
 
 当前版本：**R1.1.11**
 
