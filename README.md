@@ -10,7 +10,7 @@
 
 > R1.1.12：
 > - 修复打开迷你播放程序时“隐藏 Apple Music”只隐藏小窗、主窗口仍留在桌面的问题
-> - 歌词悬停控制条新增队列键（直接打开 Apple Music 窗口）与音量键（调节系统音量）
+> - 歌词悬停控制条新增队列键（直接打开 Apple Music 窗口）与音量键（只调节 Apple Music 应用音量，不影响系统主音量；注：Apple Music 原生音量滑块数值不会同步变化，但实际听感和音量比例会被正确控制）
 > - 内部播放时钟可用时始终以内部时钟为准，不再被 SMTC 滞后误判回退
 
 > R1.1.11：
@@ -153,7 +153,8 @@ AppleMusic桌面歌词R1.1.11.exe --snapshot out.png --delay 8   :: 运行 8 秒
 | `ttml_codec.py` | Apple Music TTML 解析：逐字时间轴、多演唱人 agent、背景和声 `x-bg` |
 | `qrc_codec.py` | QQ 音乐 QRC 解密与逐字解析 |
 | `amqueue.py` | 通过 Windows UI Automation 读取 Apple Music 播放队列首项（下一首歌名/歌手）；隐藏状态下临时最小化读取并恢复 |
-| `amwindow.py` | 隐藏 / 恢复 Apple Music 主窗口（`ShowWindow`）；读取队列时的临时最小化显示管理；轻量进程枚举用于检测用户重新打开 Apple Music |
+| `amwindow.py` | 隐藏 / 恢复 Apple Music 全部窗口（主窗口 + 迷你播放程序，`ShowWindow`）；读取队列时的临时最小化显示管理；轻量进程枚举用于检测用户重新打开 Apple Music |
+| `audio_volume.py` | 通过 Windows Core Audio 音频会话（`ISimpleAudioVolume`）只读写 Apple Music 应用音量，不影响系统主音量与其他应用 |
 | `autostart.py` | 开机自启注册表读写（HKCU Run） |
 | `config.py` / `version.py` | 路径、设置读写；版本号 |
 | `assets/app.ico`、`tools/make_icon.py` | 图标与图标生成脚本 |

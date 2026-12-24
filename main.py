@@ -660,19 +660,19 @@ class Controller(QObject):
 
     def refresh_volume(self):
         try:
-            level, muted = audio_volume.get_state()
+            level, muted = audio_volume.get_app_state()
             if level is not None:
                 self.window.set_volume(level, muted=muted)
         except Exception as e:
-            logging.debug("刷新系统音量失败: %r", e)
+            logging.debug("刷新 Apple Music 应用音量失败: %r", e)
 
     def on_volume_changed(self, level: int):
         try:
-            got, muted = audio_volume.set_volume(level, unmute=True)
+            got, muted = audio_volume.set_app_volume(level, unmute=True)
             if got is not None:
                 self.window.set_volume(got, muted=muted)
         except Exception as e:
-            logging.warning("设置系统音量失败: %r", e)
+            logging.warning("设置 Apple Music 应用音量失败: %r", e)
 
     def toggle_autostart(self, checked=None):
         want = (not autostart.is_enabled()) if checked is None else bool(checked)
@@ -876,7 +876,7 @@ def run_diag(out_path: str) -> None:
 
     try:
         import audio_volume
-        lines.append(f"audio_volume: {audio_volume.get_state()}")
+        lines.append(f"audio_volume(app): {audio_volume.get_app_state()}")
     except Exception as e:
         lines.append(f"audio_volume ERROR: {e!r}")
 
