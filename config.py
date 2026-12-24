@@ -36,7 +36,18 @@ DEFAULTS = {
     "clock_v102": False,
     # cache_key v2（保留版本信息）迁移标记：同上，必须在 DEFAULTS 里才能跨重启保留
     "cache_key_v2": False,
+    # 歌词库设置（T1.1.13）：
+    # - auto_open_lyrics_page：下一首预取后自动打开 Apple Music 歌词页，让官方 TTML 进内存
+    # - compare_lyric_sources：抓取多个已选歌词库并按完整度比较，选出最全的一份
+    # - lyrics_sources：启用的歌词库 key（按 lyrics.SOURCE_KEYS 的固定优先级顺序）
+    "auto_open_lyrics_page": True,
+    "compare_lyric_sources": False,
+    "lyrics_sources": ["apple", "amll", "qq", "lrclib", "netease"],
+    # 在顶部「歌名 · 歌手」后显示「来源：xxx」
+    "show_lyric_source": True,
 }
+
+LYRIC_SOURCE_KEYS = ("apple", "amll", "qq", "lrclib", "netease")
 
 
 def ensure_dirs() -> None:
@@ -57,6 +68,17 @@ def load_settings() -> dict:
         pass
     if not isinstance(s.get("song_offsets"), dict):
         s["song_offsets"] = {}
+    # 歌词库选择必须是有效 key 的非空列表；旧配置缺失时默认全选
+    src = s.get("lyrics_sources")
+    if isinstance(src, str):
+        src = [src]
+    if not isinstance(src, (list, tuple)):
+        src = []
+    picked = [k for k in LYRIC_SOURCE_KEYS if k in {str(x) for x in src}]
+    s["lyrics_sources"] = picked or list(LYRIC_SOURCE_KEYS)
+    s["auto_open_lyrics_page"] = bool(s.get("auto_open_lyrics_page", True))
+    s["compare_lyric_sources"] = bool(s.get("compare_lyric_sources", False))
+    s["show_lyric_source"] = bool(s.get("show_lyric_source", True))
     return s
 
 

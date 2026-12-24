@@ -96,6 +96,23 @@ class LyricsService(QObject):
         self._gen_lock = threading.Lock()
         self._upgrading: dict[str, int] = {}   # key -> 正在补校的代际号
         self._upgrading_lock = threading.Lock()
+        self._options_lock = threading.Lock()
+        self._sources = list(lyrics.normalize_sources(None))
+        self._compare = False
+
+    def set_options(self, sources, compare: bool):
+        src = list(lyrics.normalize_sources(sources))
+        with self._options_lock:
+            self._sources = src
+            self._compare = bool(compare)
+
+    def get_options(self):
+        with self._options_lock:
+            return list(self._sources), bool(self._compare)
+
+    def get_signature(self) -> str:
+        src, cmp = self.get_options()
+        return lyrics.config_signature(src, cmp)
 
     @property
     def current_gen(self) -> int:
@@ -107,28 +124,40 @@ class LyricsService(QObject):
             return gen == self._gen
 
     def _commit(self, gen: int, key: str, title: str, artist: str, duration_ms: int,
-                out: dict, album: str = "", allow_retry: bool = False) -> bool:
+                out: dict, album: str = "", allow_retry: bool = False,
+                cfg_sig: str = "", sources=None, compare: bool = False) -> bool:
         """校验与提交在同一临界区：防止旧线程通过 gen 检查后、新请求到达前的
         毫秒级窗口里写缓存/刷显示/顶替 _upgrading 映射。"""
         with self._gen_lock:
             if gen != self._gen:
                 return False
+            if out.get("lines") and cfg_sig:
+                out = dict(out)
+                out["cfg_sig"] = cfg_sig
             if out.get("lines"):
                 lyrics.save_cache(title, artist, out)
             self.loaded.emit(gen, key, out)
             if out.get("not_found"):
                 if allow_retry:
-                    self._schedule_notfound_retry(gen, key, title, artist, duration_ms, album)
+                    self._schedule_notfound_retry(
+                        gen, key, title, artist, duration_ms, album,
+                        sources=sources, compare=compare, cfg_sig=cfg_sig)
             else:
-                self._maybe_schedule_apple_upgrade(gen, key, title, artist, duration_ms, out)
+                self._maybe_schedule_apple_upgrade(
+                    gen, key, title, artist, duration_ms, out,
+                    cfg_sig=cfg_sig, sources=sources, compare=compare)
             return True
 
     def _maybe_schedule_apple_upgrade(self, gen: int, key: str, title: str, artist: str,
-                                      duration_ms: int, data):
+                                      duration_ms: int, data, cfg_sig: str = "",
+                                      sources=None, compare: bool = False):
         """非官方 TTML 歌词先用着，后台再补查一次官方 TTML（切歌后 Apple 可能晚 1-3 秒才加载）。"""
         if not isinstance(data, dict) or not data.get("lines"):
             return
-        if data.get("source") == "Apple Music 官方TTML":
+        srcs = list(lyrics.normalize_sources(sources))
+        if "apple" not in srcs:
+            return
+        if data.get("source_key") == "apple" or data.get("source") == "Apple Music 官方TTML":
             return
         with self._upgrading_lock:
             if self._upgrading.get(key) == gen:
@@ -148,9 +177,28 @@ class LyricsService(QObject):
                     should_continue=lambda: self._is_current(gen))
                 if not res or not res.get("lines"):
                     return
+                if compare:
+                    cur = {
+                        "source": data.get("source"),
+                        "kind": data.get("kind"),
+                        "lines": data.get("lines") or [],
+                        "source_key": data.get("source_key") or lyrics._source_key_of(data.get("source")),
+                    }
+                    official = {
+                        "source": res.get("source") or "Apple Music 官方TTML",
+                        "kind": "word",
+                        "lines": res["lines"],
+                        "source_key": "apple",
+                    }
+                    best = lyrics.pick_most_complete([cur, official], duration_ms)
+                    if not best or best.get("source_key") != "apple":
+                        logging.info("官方 TTML 后台补校未胜出，保留当前歌词源: %s - %s | %s",
+                                     title, artist, data.get("source"))
+                        return
                 out = {"v": lyrics.CACHE_VERSION, "title": title, "artist": artist,
                        "source": res.get("source") or "Apple Music 官方TTML",
-                       "kind": "word", "lines": res["lines"]}
+                       "kind": "word", "source_key": "apple",
+                       "lines": res["lines"], "cfg_sig": cfg_sig}
                 with self._gen_lock:
                     if gen != self._gen:
                         return
@@ -174,7 +222,8 @@ class LyricsService(QObject):
             raise
 
     def _schedule_notfound_retry(self, gen: int, key: str, title: str, artist: str,
-                                 duration_ms: int, album: str):
+                                 duration_ms: int, album: str,
+                                 sources=None, compare: bool = False, cfg_sig: str = ""):
         """「暂无歌词」也可能是官方 TTML 晚到 / 网络抖动：2 秒后完整重抓一次（仅一次）。"""
         def work():
             try:
@@ -182,11 +231,13 @@ class LyricsService(QObject):
                 if not self._is_current(gen):
                     return
                 data = lyrics.fetch_lyrics(title, artist, duration_ms, album,
-                                           should_continue=lambda: self._is_current(gen))
+                                           should_continue=lambda: self._is_current(gen),
+                                           sources=sources, compare=compare)
                 if data is None:
                     return
                 logging.info("暂无歌词延迟重试命中: %s - %s | %s", title, artist, data.get("source"))
-                self._commit(gen, key, title, artist, duration_ms, data, album)
+                self._commit(gen, key, title, artist, duration_ms, data, album,
+                             cfg_sig=cfg_sig, sources=sources, compare=compare)
             except Exception as e:
                 logging.debug("暂无歌词延迟重试异常 %s - %s: %r", title, artist, e)
 
@@ -197,24 +248,29 @@ class LyricsService(QObject):
             self._gen += 1
             gen = self._gen
         key = lyrics.cache_key(title, artist)
+        sources, compare = self.get_options()
+        cfg_sig = lyrics.config_signature(sources, compare)
         if not force:
-            cached = lyrics.load_cache(title, artist)
+            cached = lyrics.load_cache(title, artist, require_sig=cfg_sig)
             if cached is not None:
                 self.loaded.emit(gen, key, cached)
-                self._maybe_schedule_apple_upgrade(gen, key, title, artist, duration_ms, cached)
+                self._maybe_schedule_apple_upgrade(gen, key, title, artist, duration_ms, cached,
+                                                   cfg_sig=cfg_sig, sources=sources, compare=compare)
                 return
 
         def work():
             try:
                 data = lyrics.fetch_lyrics(title, artist, duration_ms, album,
-                                           should_continue=lambda: self._is_current(gen))
+                                           should_continue=lambda: self._is_current(gen),
+                                           sources=sources, compare=compare)
                 if data is None:
                     # 不缓存「暂无歌词」：之前缓存过一次失败后，换源/修正匹配也不会重新抓
                     out = {"v": lyrics.CACHE_VERSION, "title": title, "artist": artist,
                            "source": "", "lines": [], "not_found": True}
                 else:
                     out = data
-                self._commit(gen, key, title, artist, duration_ms, out, album, allow_retry=True)
+                self._commit(gen, key, title, artist, duration_ms, out, album, allow_retry=True,
+                             cfg_sig=cfg_sig, sources=sources, compare=compare)
             except Exception as e:
                 logging.warning("获取歌词失败 %s - %s: %r", title, artist, e)
                 with self._gen_lock:
@@ -246,10 +302,14 @@ class Controller(QObject):
             self.settings["cache_key_v2"] = True
             logging.info("cache_key v2：清空旧 key 的按歌偏移（一次性迁移）")
         self.service = LyricsService()
+        self.service.set_options(self.settings.get("lyrics_sources"),
+                                 bool(self.settings.get("compare_lyric_sources", False)))
         self.worker = SmtcWorker()
         self.control = SmtcControl()
         self._next_song_service = amqueue.NextSongService(self)
         self._next_song_service.result.connect(self.on_next_song_result)
+        self._lyrics_page_service = amqueue.LyricsPageService(self)
+        self._lyrics_page_service.result.connect(self.on_lyrics_page_result)
         self._next_request_id = 0
         self._next_requested_key = None
         self._next_request_key = None
@@ -366,6 +426,28 @@ class Controller(QObject):
         self.menu_lyrics_settings.addMenu(self.menu_vert_dir)
         m.addMenu(self.menu_lyrics_settings)
 
+        # 歌词库设置（T1.1.13）：官方歌词页自动打开 + 最全比对 + 歌词库多选
+        self.menu_lyrics_lib = QMenu("歌词库设置", m)
+        self.act_auto_open_lyrics = self.menu_lyrics_lib.addAction("自动打开歌词页获取官方歌词")
+        self.act_auto_open_lyrics.setCheckable(True)
+        self.act_auto_open_lyrics.triggered.connect(self.toggle_auto_open_lyrics)
+        self.act_compare_sources = self.menu_lyrics_lib.addAction("比对并选用最全歌词")
+        self.act_compare_sources.setCheckable(True)
+        self.act_compare_sources.triggered.connect(self.toggle_compare_sources)
+        self.act_show_lyric_source = self.menu_lyrics_lib.addAction("在标题显示歌词来源")
+        self.act_show_lyric_source.setCheckable(True)
+        self.act_show_lyric_source.triggered.connect(self.toggle_show_lyric_source)
+        self.menu_lyrics_lib.addSeparator()
+        self.menu_choose_sources = QMenu("选择歌词库", self.menu_lyrics_lib)
+        self.act_src = {}
+        for key in lyrics.SOURCE_KEYS:
+            act = self.menu_choose_sources.addAction(lyrics.SOURCE_LABELS.get(key, key))
+            act.setCheckable(True)
+            act.triggered.connect(lambda checked, k=key: self.toggle_source(k, checked))
+            self.act_src[key] = act
+        self.menu_lyrics_lib.addMenu(self.menu_choose_sources)
+        m.addMenu(self.menu_lyrics_lib)
+
         m.addSeparator()
         self.act_clock = m.addAction("内部时钟：未连接")
         self.act_clock.setEnabled(False)
@@ -396,6 +478,17 @@ class Controller(QObject):
         self.act_vertical.setChecked(bool(self.settings.get("vertical", False)))
         self.act_v_rtl.setChecked(not bool(self.settings.get("vertical_ltr", False)))
         self.act_v_ltr.setChecked(bool(self.settings.get("vertical_ltr", False)))
+        selected = set(lyrics.normalize_sources(self.settings.get("lyrics_sources")))
+        for key, act in getattr(self, "act_src", {}).items():
+            act.setChecked(key in selected)
+        self.act_auto_open_lyrics.setChecked(
+            bool(self.settings.get("auto_open_lyrics_page", True)))
+        self.act_auto_open_lyrics.setEnabled("apple" in selected)
+        self.act_compare_sources.setChecked(
+            bool(self.settings.get("compare_lyric_sources", False)))
+        if hasattr(self, "act_show_lyric_source"):
+            self.act_show_lyric_source.setChecked(
+                bool(self.settings.get("show_lyric_source", True)))
         self.act_autostart.setChecked(autostart.is_enabled())
         try:
             hwnd = amwindow.find_main_window()
@@ -508,9 +601,27 @@ class Controller(QObject):
             artist = str(res.get("artist", "") or "").strip()
             self.window.set_next_song(title, artist)
             logging.info("下一首: %s - %s（%s ms）", title, artist, res.get("elapsed_ms", "?"))
+            # T1.1.13：提前打开歌词页，下一首开始后页面自动切换并加载官方 TTML
+            selected = set(lyrics.normalize_sources(self.settings.get("lyrics_sources")))
+            if (self.settings.get("auto_open_lyrics_page", True)
+                    and "apple" in selected):
+                try:
+                    self._lyrics_page_service.request()
+                    logging.info("已请求自动打开歌词页（为下一首加载官方 TTML）")
+                except Exception as e:
+                    logging.warning("请求自动打开歌词页失败: %r", e)
         else:
             self.window.set_no_next_song()
             logging.info("当前已经是队列最后一首（%s ms）", res.get("elapsed_ms", "?"))
+
+    def on_lyrics_page_result(self, res):
+        if isinstance(res, dict) and res.get("ok"):
+            if res.get("changed"):
+                logging.info("歌词页已自动打开（获取官方 TTML）")
+            else:
+                logging.debug("歌词页原本已打开，无需操作")
+        elif isinstance(res, dict):
+            logging.warning("自动打开歌词页失败: %r", res.get("error"))
 
     def _mark_am_shown(self):
         """自动取消隐藏状态，并把菜单动作文案恢复为「隐藏...」。"""
@@ -633,6 +744,64 @@ class Controller(QObject):
         self.persist()
         self.sync_menu()
         self.window.update()
+
+    # ---------------- 歌词库设置（T1.1.13）
+
+    def _apply_lyrics_library_options(self, refetch: bool = True):
+        """把当前歌词库设置同步给歌词线程；必要时立即重抓当前歌。"""
+        sources = list(lyrics.normalize_sources(self.settings.get("lyrics_sources")))
+        compare = bool(self.settings.get("compare_lyric_sources", False))
+        self.settings["lyrics_sources"] = sources
+        self.service.set_options(sources, compare)
+        self.persist()
+        self.sync_menu()
+        if not refetch:
+            return
+        title, artist = self.window.current_key()
+        if not title:
+            return
+        logging.info("歌词库设置变更，重新搜索当前歌: %s - %s | sources=%s compare=%s",
+                     title, artist, ",".join(sources), compare)
+        self.window.set_loading()
+        self.service.request(title, artist, int(self.window.duration_ms()),
+                             force=True, album=self.window.current_album())
+
+    def toggle_auto_open_lyrics(self, checked):
+        self.settings["auto_open_lyrics_page"] = bool(checked)
+        self.persist()
+        self.sync_menu()
+        logging.info("自动打开歌词页获取官方歌词: %s", bool(checked))
+
+    def toggle_show_lyric_source(self, checked):
+        self.settings["show_lyric_source"] = bool(checked)
+        self.persist()
+        self.sync_menu()
+        self.window.relayout()
+        logging.info("在标题显示歌词来源: %s", bool(checked))
+
+    def toggle_compare_sources(self, checked):
+        self.settings["compare_lyric_sources"] = bool(checked)
+        logging.info("比对并选用最全歌词: %s", bool(checked))
+        self._apply_lyrics_library_options(refetch=True)
+
+    def toggle_source(self, key: str, checked: bool):
+        current = set(lyrics.normalize_sources(self.settings.get("lyrics_sources")))
+        if checked:
+            current.add(key)
+        else:
+            if len(current) <= 1 and key in current:
+                try:
+                    self.tray.showMessage(
+                        version.APP_NAME, "至少保留一个歌词库。",
+                        QSystemTrayIcon.MessageIcon.Information, 2200)
+                except Exception:
+                    pass
+                self.sync_menu()
+                return
+            current.discard(key)
+        self.settings["lyrics_sources"] = list(lyrics.normalize_sources(current))
+        logging.info("选择歌词库: %s", ",".join(self.settings["lyrics_sources"]))
+        self._apply_lyrics_library_options(refetch=True)
 
     def on_control_clicked(self, cmd: str):
         logging.info("悬停控制条: %s", cmd)
@@ -776,6 +945,10 @@ class Controller(QObject):
             pass
         try:
             self._next_song_service.stop()
+        except Exception:
+            pass
+        try:
+            self._lyrics_page_service.stop()
         except Exception:
             pass
         try:

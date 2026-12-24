@@ -108,6 +108,7 @@ class LyricsWindow(QWidget):
         self._title = ""
         self._artist = ""
         self._album = ""
+        self._lyric_source = ""   # 当前歌词来源（显示在歌名 · 歌手后）
         self._duration_ms = 0.0
         self._anchor_ms = 0.0
         self._anchor_t = time.monotonic()
@@ -368,7 +369,8 @@ class LyricsWindow(QWidget):
             key = (avail.width(), avail.height(), fs, id(self._lines),
                    bool(self.settings.get("show_header", True)),
                    bool(self.settings.get("show_translation", True)),
-                   self._title, self._artist)
+                   self._title, self._artist, getattr(self, "_lyric_source", ""),
+                   bool(self.settings.get("show_lyric_source", True)))
             if getattr(self, "_v_fix_key", None) != key:
                 self._v_fix_key = key
                 w0 = self._vert_song_max_width(fs, h0)
@@ -530,6 +532,7 @@ class LyricsWindow(QWidget):
     def set_loading(self):
         self._lines = []
         self._times = []
+        self._lyric_source = ""
         self._mode = "loading"
         self._relayout()
         self.update()
@@ -617,20 +620,24 @@ class LyricsWindow(QWidget):
         if not isinstance(data, dict) or data.get("error"):
             self._lines = []
             self._times = []
+            self._lyric_source = ""
             self._mode = "error"
         elif data.get("lines"):
             lines = self._normalize_lines(data["lines"])
             if lines:
                 self._lines = lines
                 self._times = [x["t"] for x in lines]
+                self._lyric_source = str(data.get("source") or "").strip()
                 self._mode = "ready"
             else:
                 self._lines = []
                 self._times = []
+                self._lyric_source = ""
                 self._mode = "notfound"
         else:
             self._lines = []
             self._times = []
+            self._lyric_source = ""
             self._mode = "notfound"
         self._last_paint_t = time.monotonic()
         self._relayout()
@@ -644,6 +651,7 @@ class LyricsWindow(QWidget):
                 self._title = ""
                 self._artist = ""
                 self._album = ""
+                self._lyric_source = ""
                 self._lines = []
                 self._times = []
                 self.clear_next_song()
@@ -665,6 +673,7 @@ class LyricsWindow(QWidget):
                 self._title = ""
                 self._artist = ""
                 self._album = ""
+                self._lyric_source = ""
                 self._lines = []
                 self._times = []
                 self.clear_next_song()
@@ -677,6 +686,7 @@ class LyricsWindow(QWidget):
             self._found = True
             self._title, self._artist = title, artist
             self._album = album
+            self._lyric_source = ""
             self._status = status
             self._duration_ms = float(st.get("duration_ms", 0.0) or 0.0)
             self._anchor_ms = float(st.get("position_ms", 0.0))
@@ -1030,14 +1040,20 @@ class LyricsWindow(QWidget):
             p.restore()
 
     def _header_text(self) -> str:
-        """顶部常驻文字：歌名 · 歌手（SMTC 的 artist 形如「周杰伦 — 专辑」，只取歌手部分）。"""
+        """顶部常驻文字：歌名 · 歌手 · 来源：xxx（SMTC 的 artist 形如「周杰伦 — 专辑」，只取歌手部分）。"""
         title = (self._title or "").strip()
         artist = (self._artist or "").strip()
         if artist:
             artist = artist.split(" — ")[0].strip() or artist
         if title and artist:
-            return f"{title} · {artist}"
-        return title or artist
+            text = f"{title} · {artist}"
+        else:
+            text = title or artist
+        source = str(getattr(self, "_lyric_source", "") or "").strip()
+        if (text and source
+                and bool(self.settings.get("show_lyric_source", True))):
+            text = f"{text} · 来源：{source}"
+        return text
 
     def _placeholder_line(self, kind: str, start_ms: float = 0.0, end_ms: float = 0.0) -> dict:
         if kind == "interlude":

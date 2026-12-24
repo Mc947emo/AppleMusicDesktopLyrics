@@ -25,6 +25,8 @@ from PySide6.QtCore import QObject, Signal
 import amwindow
 
 UIA_TIMEOUT = 2.0
+# 队列读取与歌词页开关都会操作 Apple Music 的 WinUI/UIA，串行执行避免同时 Toggle 两个面板
+_UIA_OP_LOCK = threading.Lock()
 
 
 def _create_uia():
@@ -196,6 +198,12 @@ def _read_next_song(uia, UIA, hwnd):
 
 
 def read_next_song_once(uia_bundle=None):
+    """读取一次下一首（串行锁保护，可与歌词页开关互斥）。"""
+    with _UIA_OP_LOCK:
+        return _read_next_song_once(uia_bundle)
+
+
+def _read_next_song_once(uia_bundle=None):
     """读取一次下一首（可在任意已初始化 COM 的线程调用）。
 
     返回 dict：{"ok": True, "title": "...", "artist": "...", "has_next": True}
@@ -241,6 +249,177 @@ def read_next_song_once(uia_bundle=None):
                     and amwindow.get_window_pid(prev_fg) != am_pid):
                 if amwindow.restore_foreground(prev_fg, only_if_pid=am_pid):
                     logging.info("读取下一首后恢复原前台窗口 hwnd=%s", prev_fg)
+
+
+def _finish_no_activate(prev_fg, am_pid, hwnd, old_exstyle, revealed, fg_after):
+    """恢复临时显示/扩展样式，并兜底把被 Apple Music 抢走的前台焦点还回去。"""
+    try:
+        if revealed:
+            amwindow.end_temp_reveal(revealed, hide=True)
+    finally:
+        amwindow.end_no_activate(hwnd, old_exstyle)
+        cur = amwindow.get_foreground_window()
+        if (prev_fg and cur != prev_fg and cur == fg_after
+                and amwindow.get_window_pid(cur) == am_pid
+                and amwindow.get_window_pid(prev_fg) != am_pid):
+            if amwindow.restore_foreground(prev_fg, only_if_pid=am_pid):
+                logging.info("UIA 操作后恢复原前台窗口 hwnd=%s", prev_fg)
+
+
+def _toggle_lyrics_page(uia, UIA, hwnd):
+    """找到 LyricsToggleButton，只有关闭时才打开；已打开绝不重复 Toggle。"""
+    cond_btn = uia.CreatePropertyCondition(
+        UIA.UIA_AutomationIdPropertyId, "LyricsToggleButton"
+    )
+    root = None
+    btn = None
+    deadline = time.monotonic() + UIA_TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            root = uia.ElementFromHandle(hwnd)
+            btn = root.FindFirst(UIA.TreeScope_Descendants, cond_btn)
+            if btn is not None:
+                break
+        except Exception:
+            btn = None
+        time.sleep(0.025)
+    if btn is None:
+        return {"ok": False, "error": "lyrics_button_not_found"}
+
+    tp = None
+    last_err = None
+    for _ in range(6):
+        try:
+            unk = btn.GetCurrentPattern(UIA.UIA_TogglePatternId)
+            tp = unk.QueryInterface(UIA.IUIAutomationTogglePattern)
+            break
+        except Exception as e:
+            last_err = e
+            tp = None
+            try:
+                root = uia.ElementFromHandle(hwnd)
+                btn = root.FindFirst(UIA.TreeScope_Descendants, cond_btn)
+            except Exception:
+                btn = None
+            if btn is None:
+                break
+            time.sleep(0.05)
+    if tp is None:
+        return {"ok": False, "error": "lyrics_toggle_pattern_unavailable: %r" % (last_err,)}
+
+    on_state = getattr(UIA, "ToggleState_On", 1)
+    off_state = getattr(UIA, "ToggleState_Off", 0)
+    state = _first_value(tp.CurrentToggleState)
+    if state == on_state:
+        return {"ok": True, "changed": False, "state": "on"}
+    if state != off_state:
+        # 状态未知时绝不操作，避免把已打开的歌词页关掉
+        return {"ok": False, "error": "lyrics_state_unknown: %r" % (state,)}
+
+    try:
+        tp.Toggle()
+    except Exception as e:
+        return {"ok": False, "error": "lyrics_toggle_failed: %r" % (e,)}
+
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        try:
+            if _first_value(tp.CurrentToggleState) == on_state:
+                return {"ok": True, "changed": True, "state": "on"}
+        except Exception:
+            break
+        time.sleep(0.03)
+    # Toggle 已调用成功，但状态回读未刷新：按已打开返回，避免误报失败
+    return {"ok": True, "changed": True, "state": "on", "verified": False}
+
+
+def ensure_lyrics_page_open_once(uia_bundle=None):
+    """打开 Apple Music 歌词页（只开不关，不抢焦点），供下一首预取后获取官方 TTML。
+
+    复用 read_next_song_once 的 no-activate + 临时最小化显示实现；返回
+    {"ok": True, "changed": bool, "state": "on"} 或 {"ok": False, "error": "..."}。
+    """
+    with _UIA_OP_LOCK:
+        return _ensure_lyrics_page_open_once(uia_bundle)
+
+
+def _ensure_lyrics_page_open_once(uia_bundle=None):
+    if uia_bundle is None:
+        try:
+            ctypes.windll.ole32.CoInitializeEx(None, 0x2)
+        except Exception:
+            pass
+        uia_bundle = _create_uia()
+    uia, UIA = uia_bundle
+    hwnd = amwindow.find_main_window()
+    if not hwnd:
+        return {"ok": False, "error": "apple_music_window_not_found"}
+
+    prev_fg = amwindow.get_foreground_window()
+    am_pid = amwindow.get_window_pid(hwnd)
+    old_exstyle = amwindow.begin_no_activate(hwnd)
+    was_hidden = not amwindow.is_window_visible(hwnd)
+    revealed = None
+    try:
+        if was_hidden:
+            revealed = amwindow.begin_temp_reveal(hwnd)
+            if not revealed:
+                return {"ok": False, "error": "temp_reveal_failed"}
+            time.sleep(0.05)
+        return _toggle_lyrics_page(uia, UIA, hwnd)
+    finally:
+        fg_after = amwindow.get_foreground_window()
+        _finish_no_activate(prev_fg, am_pid, hwnd, old_exstyle, revealed, fg_after)
+
+
+class LyricsPageService(QObject):
+    """后台线程：串行执行「确保歌词页打开」，失败只记日志不影响歌词主流程。"""
+
+    result = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._event = threading.Event()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="lyrics-page", daemon=True)
+        self._thread.start()
+
+    def request(self) -> None:
+        self._event.set()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._event.set()
+        try:
+            self._thread.join(timeout=1.0)
+        except Exception:
+            pass
+
+    def _run(self):
+        try:
+            ctypes.windll.ole32.CoInitializeEx(None, 0x2)
+        except Exception:
+            pass
+        uia_bundle = None
+        while not self._stop.is_set():
+            if not self._event.wait(0.25):
+                continue
+            self._event.clear()
+            if self._stop.is_set():
+                break
+            if uia_bundle is None:
+                try:
+                    uia_bundle = _create_uia()
+                except Exception as e:
+                    logging.warning("初始化歌词页 UI Automation 失败: %r", e)
+                    self.result.emit({"ok": False, "error": "uia_init_failed: %r" % (e,)})
+                    continue
+            try:
+                res = ensure_lyrics_page_open_once(uia_bundle)
+            except Exception as e:
+                logging.warning("自动打开歌词页异常: %r", e)
+                res = {"ok": False, "error": repr(e)}
+            self.result.emit(res)
 
 
 def self_check():

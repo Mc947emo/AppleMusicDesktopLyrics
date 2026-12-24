@@ -249,6 +249,130 @@ for _ltr in (True, False):
     check("竖排近歌名=后一句(%s)" % ("ltr" if _ltr else "rtl"),
           lyr[0][1] == "当前句" and lyr[1][1] == "下一句" and d0 > d1)
 
+# ---- 11 T1.1.13 歌词库设置 / 最全比对 / 缓存签名
+import json as _json
+import lyrics as ly
+import config as cfg
+import version as ver
+import amqueue as aq
+
+check("T1.1.13 版本号", ver.VERSION == "T1.1.13")
+check("歌词库默认全部启用", list(cfg.DEFAULTS["lyrics_sources"]) == list(cfg.LYRIC_SOURCE_KEYS))
+check("歌词库设置默认值", cfg.DEFAULTS["auto_open_lyrics_page"] is True
+      and cfg.DEFAULTS["compare_lyric_sources"] is False)
+check("来源规范化顺序+去重", ly.normalize_sources(["qq", "apple", "qq", "bogus"]) == ("apple", "qq"))
+check("来源为空回退全部", ly.normalize_sources([]) == ly.SOURCE_KEYS)
+check("配置签名区分来源与比对", ly.config_signature(["apple", "amll"], False) !=
+      ly.config_signature(["apple", "amll"], True)
+      and ly.config_signature(["qq", "amll"], False) == "amll,qq|first")
+
+_old_sf = cfg.SETTINGS_FILE
+_tmpdir = tempfile.mkdtemp(prefix="aml_cfg_")
+try:
+    cfg.SETTINGS_FILE = __import__("pathlib").Path(_tmpdir) / "settings.json"
+    cfg.SETTINGS_FILE.write_text(_json.dumps({
+        "lyrics_sources": ["qq", "bad", "apple"],
+        "auto_open_lyrics_page": 0, "compare_lyric_sources": 1}), "utf-8")
+    _st = cfg.load_settings()
+    check("设置校验来源顺序", _st["lyrics_sources"] == ["apple", "qq"])
+    check("设置布尔转换", _st["auto_open_lyrics_page"] is False and _st["compare_lyric_sources"] is True)
+    cfg.SETTINGS_FILE.write_text(_json.dumps({"lyrics_sources": []}), "utf-8")
+    check("空来源回退全选", cfg.load_settings()["lyrics_sources"] == list(cfg.LYRIC_SOURCE_KEYS))
+finally:
+    cfg.SETTINGS_FILE = _old_sf
+    shutil.rmtree(_tmpdir, ignore_errors=True)
+
+# 最全比对：主歌词覆盖同档 → bg 和声多者胜；同覆盖下逐字轴胜普通 LRC
+_l1 = [mkline(0, 1000, "园游会影片在播放"), mkline(1000, 2000, "这个世界约好一起逛")]
+_l2 = [dict(x) for x in _l1] + [{"t": 500, "e": 1500, "text": "和声", "tr": "", "bg": True, "w": []}]
+_l3 = [dict(x, w=[{"t": x["t"], "e": x["e"], "text": x["text"]}]) for x in _l1]
+_cands = [
+    {"source": "A", "source_key": "apple", "kind": "word", "lines": _l1},
+    {"source": "B", "source_key": "amll", "kind": "word", "lines": _l2},
+    {"source": "C", "source_key": "qq", "kind": "word", "lines": _l3},
+]
+_best = ly.pick_most_complete(_cands + [{"source": "D", "source_key": "lrclib", "kind": "line", "lines": _l1}], 6000)
+check("比对：和声多的 AMLL 胜出", _best and _best["source_key"] == "amll")
+_only_main = [c for c in _cands if c["source_key"] in ("qq", "lrclib")] + [
+    {"source": "D", "source_key": "lrclib", "kind": "line", "lines": _l1}]
+check("比对：同主歌词时逐字胜普通LRC",
+      ly.pick_most_complete(_only_main, 6000)["source_key"] == "qq")
+
+# 缓存签名：配置变化后旧缓存被拒绝；旧版无签名缓存仅默认配置兼容
+_old_ld = cfg.LYRICS_DIR
+_tmpdir2 = tempfile.mkdtemp(prefix="aml_cache_")
+try:
+    cfg.LYRICS_DIR = __import__("pathlib").Path(_tmpdir2)
+    _sig = ly.config_signature(["apple", "amll"], True)
+    ly.save_cache("测试歌", "测试歌手", {"v": ly.CACHE_VERSION, "lines": _l1, "source": "X",
+                                        "cfg_sig": _sig})
+    check("缓存同签名命中", ly.load_cache("测试歌", "测试歌手", require_sig=_sig) is not None)
+    check("缓存签名不同拒绝", ly.load_cache(
+        "测试歌", "测试歌手", require_sig=ly.config_signature(["qq"], False)) is None)
+    ly.save_cache("旧歌", "测试歌手", {"v": ly.CACHE_VERSION, "lines": _l1, "source": "X"})
+    check("旧缓存默认签名兼容", ly.load_cache(
+        "旧歌", "测试歌手", require_sig=ly.config_signature(None, False)) is not None)
+    check("旧缓存非默认签名拒绝", ly.load_cache(
+        "旧歌", "测试歌手", require_sig=ly.config_signature(["amll"], True)) is None)
+finally:
+    cfg.LYRICS_DIR = _old_ld
+    shutil.rmtree(_tmpdir2, ignore_errors=True)
+
+# 仅官方源：借其他源做文本参照校验，只返回官方结果
+_orig_invoke = ly._invoke_source
+_orig_verify = ly._verify_pending_apple
+_orig_scan = ly._search_apple_mem
+try:
+    def _fake_invoke(key, title, artist, artist_disp, duration_s, album, should_continue=None):
+        if key == "apple":
+            ly._APPLE_PENDING[ly.cache_key(title, artist)] = [(0.0, {"duration_ms": 253000})]
+            return None
+        return {"source": "AMLL TTML", "kind": "word", "lines": _l1, "source_key": key}
+    def _fake_verify(title, artist, ref_lines):
+        return {"source": "Apple Music 官方TTML", "kind": "word", "lines": _l1}
+    ly._invoke_source = _fake_invoke
+    ly._verify_pending_apple = _fake_verify
+    ly._search_apple_mem = lambda *a, **k: None
+    _ro = ly.fetch_lyrics("园游会", "周杰伦", 253000, album="七里香", sources=["apple"], compare=False)
+    check("仅官方源：参照校验后返回官方结果",
+          _ro is not None and _ro.get("source_key") == "apple"
+          and _ro.get("source") == "Apple Music 官方TTML")
+finally:
+    ly._invoke_source = _orig_invoke
+    ly._verify_pending_apple = _orig_verify
+    ly._search_apple_mem = _orig_scan
+    ly._APPLE_PENDING.clear()
+
+# 歌词页 UIA：窗口不存在时安全返回失败；存在 Toggle 封装
+check("歌词页服务存在", hasattr(aq, "LyricsPageService"))
+_old_fmw = aw.find_main_window
+try:
+    aw.find_main_window = lambda: 0
+    _r = aq.ensure_lyrics_page_open_once((None, None))
+    check("无窗口时安全返回", isinstance(_r, dict) and not _r.get("ok")
+          and _r.get("error") == "apple_music_window_not_found")
+finally:
+    aw.find_main_window = _old_fmw
+
+# ---- 11.1 顶部歌名后显示歌词来源
+o = newov()
+o._title = "园游会"
+o._artist = "周杰伦 — 七里香"
+o._lyric_source = "AMLL TTML"
+check("歌名·歌手后显示来源", o._header_text() == "园游会 · 周杰伦 · 来源：AMLL TTML")
+o.settings["show_lyric_source"] = False
+check("关闭来源选项后不显示", o._header_text() == "园游会 · 周杰伦")
+o.settings["show_lyric_source"] = True
+o._lyric_source = ""
+check("无来源时不显示来源后缀", o._header_text() == "园游会 · 周杰伦")
+check("标题来源选项默认开启", cfg.DEFAULTS.get("show_lyric_source") is True)
+
+# 歌词服务配置快照
+_svc = mn.LyricsService()
+_svc.set_options(["amll", "qq"], True)
+check("歌词服务保存来源与比对", _svc.get_options() == (["amll", "qq"], True))
+check("歌词服务签名", _svc.get_signature() == "amll,qq|compare")
+
 bad = [n for n, ok in PASS if not ok]
 print("\n%d/%d passed" % (len(PASS) - len(bad), len(PASS)))
 sys.exit(1 if bad else 0)

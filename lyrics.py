@@ -12,6 +12,7 @@
 """
 import base64
 import bisect
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import html
 import json
@@ -33,6 +34,21 @@ import ttml_codec
 # 缓存结构版本：6 = 官方 TTML 必须文本校验 + cache_key 保留版本信息（Live/feat 不再撞 key）。
 # 升 6 让旧版可能错认的官方 TTML 缓存（v5）全部失效重抓。
 CACHE_VERSION = 6
+
+# 歌词库 key 与展示名（固定优先级顺序：官方 > AMLL > QQ > LRCLIB > 网易云）
+SOURCE_KEYS = ("apple", "amll", "qq", "lrclib", "netease")
+SOURCE_LABELS = {
+    "apple": "官方 Apple Music TTML",
+    "amll": "AMLL TTML",
+    "qq": "QQ 音乐",
+    "lrclib": "LRCLIB",
+    "netease": "网易云音乐",
+}
+_SOURCE_PRIORITY = {k: i for i, k in enumerate(SOURCE_KEYS)}
+_COMPARE_TIMEOUT_S = 5.0
+_COMPARE_COVERAGE_TOL = 0.02   # 主歌词覆盖率差 < 2% 视为同档，再比和声/逐字
+_COMPARE_MIN_COVERAGE = 0.55   # 多候选时覆盖率低于此值视为错歌/残片
+_COMPARE_DROP_GAP = 0.25       # 比最高覆盖率低超过 25% 直接淘汰
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -644,6 +660,36 @@ def _verify_pending_apple(title: str, artist: str, ref_lines):
     return res
 
 
+def _recover_apple_only(title: str, artist: str, artist_disp: str, duration_s,
+                        album: str, should_continue=None):
+    """仅启用官方歌词库时：借其他源取参照文本校验暂存的官方 TTML（不返回参照源歌词）。"""
+    key = cache_key(title, artist)
+    with _APPLE_MEM_LOCK:
+        has_pending = bool(_APPLE_PENDING.get(key))
+    if not has_pending:
+        return None
+    ref_lines = None
+    for ref_key in ("amll", "qq", "lrclib", "netease"):
+        if should_continue is not None and not should_continue():
+            return None
+        try:
+            cand = _invoke_source(ref_key, title, artist, artist_disp, duration_s,
+                                  album, should_continue=should_continue)
+        except Exception as e:
+            logging.debug("官方歌词校验参照源 %s 失败: %r", ref_key, e)
+            cand = None
+        if cand and cand.get("lines"):
+            ref_lines = cand["lines"]
+            logging.info("仅官方歌词库：用 %s 文本作参照校验官方 TTML", SOURCE_LABELS.get(ref_key, ref_key))
+            break
+    if not ref_lines:
+        return None
+    official = _normalize_candidate(_verify_pending_apple(title, artist_disp, ref_lines), "apple")
+    if official:
+        return official
+    return None
+
+
 def search_apple_mem_with_ref(title: str, artist: str, duration_s: float | None,
                               ref_lines: list, attempts: int = 4, sleep_s: float = 0.45,
                               should_continue=None):
@@ -1120,63 +1166,369 @@ def _search_qq(title: str, artist: str, duration_s: float | None, album: str = "
     return {"source": "QQ音乐", "kind": "line", "lyric": lrc, "trans": trans}
 
 
-def fetch_lyrics(title: str, artist: str, duration_ms: float = 0, album: str = "",
-                 should_continue=None):
-    """返回 {"v", "source", "lines": [{"t","e","text","tr","w",...}, ...]}；确无歌词返回 None；网络异常抛出。
+# ---------------------------------------------------------------- 歌词库选择 / 最全比对（T1.1.13）
 
-    w（逐字时间轴）为 [[word_start_ms, word_end_ms, 文本], ...] 或 None（逐行 LRC 源）。
-    行里可能带 bg=True（背景和声）与 agent/role（演唱人），用于合唱时同时显示两行。
-    should_continue：可选回调，每个源尝试前检查（代际过期时提前中止，避免快速切歌累积抓网线程）。
+def normalize_sources(sources) -> tuple:
+    """把设置里的歌词库列表规范成固定优先级顺序的非空 tuple。
+
+    None / 非法值 / 空列表统一回退为全部歌词库，避免旧设置或损坏配置导致完全没有歌词源。
     """
-    artist_disp = clean_artist(artist)
-    dur_s = (duration_ms / 1000.0) if duration_ms else None
-    res = None
-    responded = False
-    last_err = None
-    # 优先 Apple Music 官方 TTML（直接读 AppleMusic.exe 已加载的内存歌词）：逐字最准、合唱重叠与
-    # 背景和声都在，且覆盖 AMLL 没收录的歌；再回退 AMLL 镜像 → QQ QRC → QQ LRC → LRCLIB → 网易云
-    for fn in (_search_apple_mem, _search_amll, _search_qq, _search_lrclib, _search_netease):
-        if should_continue is not None and not should_continue():
-            return None
-        try:
-            if fn is _search_apple_mem:
-                r = fn(title, artist_disp, dur_s, album, should_continue=should_continue)
-            else:
-                r = fn(title, artist_disp, dur_s, album)
-            responded = True
-            if r:
-                res = r
-                break
-        except Exception as e:  # 单个源失败换下一个
-            last_err = e
-    if res is None:
-        if not responded and last_err is not None:
-            raise last_err
-        return None
+    if sources is None:
+        return tuple(SOURCE_KEYS)
+    if isinstance(sources, str):
+        sources = [sources]
+    picked = []
+    try:
+        wanted = {str(x).strip().lower() for x in sources}
+    except Exception:
+        wanted = set()
+    for k in SOURCE_KEYS:
+        if k in wanted:
+            picked.append(k)
+    return tuple(picked) if picked else tuple(SOURCE_KEYS)
 
-    if res.get("kind") == "word":
-        # 官方源无本地参照时暂存过候选：现在回退源歌词到手，做一次后置校验，
-        # 校验通过就升级为官方 TTML（逐字最准、时间轴与播放音频同源）
-        if res["source"] != "Apple Music 官方TTML":
-            official = _verify_pending_apple(title, artist_disp, res["lines"])
-            if official:
-                res = official
-        return {"v": CACHE_VERSION, "source": res["source"], "lines": res["lines"]}
 
-    lines = parse_lrc(res["lyric"])
+def config_signature(sources, compare: bool) -> str:
+    """歌词库配置签名：用于缓存校验（选源集合 + 是否开启最全比对）。"""
+    return ",".join(normalize_sources(sources)) + ("|compare" if compare else "|first")
+
+
+def _source_key_of(source_name: str, fallback: str = "") -> str:
+    s = str(source_name or "").strip()
+    if s == "Apple Music 官方TTML":
+        return "apple"
+    if s == "Apple Music TTML":
+        return "amll"
+    if s.startswith("QQ音乐"):
+        return "qq"
+    if s == "LRCLIB":
+        return "lrclib"
+    if s == "网易云音乐":
+        return "netease"
+    return fallback or "apple"
+
+
+def _lrc_result_to_lines(res: dict):
+    """LRC 来源统一转换为内部歌词行结构（与旧 fetch_lyrics 行为一致）。"""
+    lines = parse_lrc(res.get("lyric") or "")
     if not lines:
         return None
     full = _attach_translation(lines, res.get("trans") or "")
     out = []
-    # 统一简体
     for t, s, tr in full:
         s = _to_simplified(s)
         tr = _to_simplified(tr) if tr else ""
         out.append({"t": int(t), "e": 0, "text": s, "tr": tr, "w": None})
-    official = _verify_pending_apple(title, artist_disp, out)
-    if official:
-        return {"v": CACHE_VERSION, "source": official["source"], "lines": official["lines"]}
-    return {"v": CACHE_VERSION, "source": res["source"], "lines": out}
+    return out or None
+
+
+def _normalize_candidate(res, source_key: str = ""):
+    """把来源返回结构统一成 {"source","kind","lines","source_key"}。"""
+    if not res:
+        return None
+    key = source_key or _source_key_of(res.get("source"))
+    if res.get("kind") == "word":
+        lines = res.get("lines") or []
+    else:
+        lines = _lrc_result_to_lines(res)
+    if not lines:
+        return None
+    kind = res.get("kind") or ("word" if any(ln.get("w") for ln in lines) else "line")
+    source_label = res.get("source") or SOURCE_LABELS.get(key, key)
+    if key == "amll":
+        # 第三方 AMLL 镜像，避免和官方 Apple Music TTML 混淆
+        source_label = SOURCE_LABELS["amll"]
+    return {
+        "source": source_label,
+        "kind": kind,
+        "lines": lines,
+        "source_key": key,
+    }
+
+
+def _invoke_source(key: str, title: str, artist: str, artist_disp: str,
+                   duration_s, album: str, should_continue=None):
+    """调用单个歌词库并返回统一候选结构；异常向上抛，由调用方决定回退/记录。"""
+    if should_continue is not None and not should_continue():
+        return None
+    if key == "apple":
+        r = _search_apple_mem(title, artist_disp, duration_s, album,
+                              should_continue=should_continue)
+    elif key == "amll":
+        r = _search_amll(title, artist_disp, duration_s, album)
+    elif key == "qq":
+        r = _search_qq(title, artist_disp, duration_s, album)
+    elif key == "lrclib":
+        r = _search_lrclib(title, artist_disp, duration_s, album)
+    elif key == "netease":
+        r = _search_netease(title, artist_disp, duration_s, album)
+    else:
+        return None
+    return _normalize_candidate(r, key)
+
+
+def _candidate_metrics(cand: dict, duration_ms=None, union_bigrams=None):
+    """计算候选歌词的完整度指标（用于多来源比较）。"""
+    lines = [ln for ln in (cand.get("lines") or []) if isinstance(ln, dict)]
+    main = [ln for ln in lines if not ln.get("bg")]
+    bg = [ln for ln in lines if ln.get("bg")]
+    main_text = "".join(_norm_s(ln.get("text") or "") for ln in main)
+    if len(main_text) >= 2:
+        bigrams = {main_text[i:i + 2] for i in range(len(main_text) - 1)}
+    elif main_text:
+        bigrams = {main_text}
+    else:
+        bigrams = set()
+    if union_bigrams:
+        main_cov = len(bigrams & union_bigrams) / float(len(union_bigrams))
+    else:
+        main_cov = 1.0 if bigrams else 0.0
+
+    bg_count = sum(1 for ln in bg if _norm_s(ln.get("text") or ""))
+    word_lines = sum(1 for ln in lines if ln.get("w"))
+    word_ratio = (word_lines / float(len(lines))) if lines else 0.0
+    agents = {
+        str(ln.get("agent") or ln.get("role") or "").strip()
+        for ln in lines
+        if str(ln.get("agent") or ln.get("role") or "").strip()
+    }
+    trans_count = sum(1 for ln in lines if str(ln.get("tr") or "").strip())
+
+    ts = []
+    for ln in lines:
+        try:
+            ts.append(int(ln.get("t") or 0))
+        except Exception:
+            ts.append(0)
+    timing_ok = True
+    if ts:
+        if min(ts) < -1000:
+            timing_ok = False
+        if duration_ms and max(ts) > int(duration_ms) + 8000:
+            timing_ok = False
+        inversions = sum(1 for a, b in zip(ts, ts[1:]) if b < a - 50)
+        if inversions > max(2, len(ts) // 5):
+            timing_ok = False
+
+    return {
+        "source_key": cand.get("source_key") or _source_key_of(cand.get("source")),
+        "source": cand.get("source") or "",
+        "main_cov": main_cov,
+        "main_chars": len(main_text),
+        "bigrams": bigrams,
+        "bg_count": bg_count,
+        "word_ratio": word_ratio,
+        "agent_count": len(agents),
+        "trans_count": trans_count,
+        "timing_ok": timing_ok,
+        "total_lines": len(lines),
+    }
+
+
+def _is_better_candidate(a: dict, b: dict) -> bool:
+    """候选 a 是否比 b 更完整（指标已含 main_cov 等）。"""
+    if a["main_cov"] - b["main_cov"] > _COMPARE_COVERAGE_TOL:
+        return True
+    if b["main_cov"] - a["main_cov"] > _COMPARE_COVERAGE_TOL:
+        return False
+    if a["bg_count"] != b["bg_count"]:
+        return a["bg_count"] > b["bg_count"]
+    wa, wb = round(a["word_ratio"], 2), round(b["word_ratio"], 2)
+    if wa != wb:
+        return wa > wb
+    if a["agent_count"] != b["agent_count"]:
+        return a["agent_count"] > b["agent_count"]
+    if a["trans_count"] != b["trans_count"]:
+        return a["trans_count"] > b["trans_count"]
+    return (_SOURCE_PRIORITY.get(a["source_key"], 99)
+            < _SOURCE_PRIORITY.get(b["source_key"], 99))
+
+
+def pick_most_complete(candidates: list, duration_ms=None):
+    """在多个候选歌词之间选出最完整的一份。
+
+    规则：
+      1. 过滤时间轴异常候选（全部异常时退回不筛）
+      2. 以所有候选主歌词的 bigram 并集算覆盖率，淘汰明显错歌/残片
+      3. 主歌词覆盖率差 < 2% 视为同档；再比 bg 和声数 → 逐字覆盖率 →
+         演唱人数 → 翻译数 → 固定来源优先级
+    返回值是候选 dict（含 source/lines/source_key）。
+    """
+    cands = [c for c in (candidates or []) if isinstance(c, dict) and c.get("lines")]
+    if not cands:
+        return None
+    if len(cands) == 1:
+        return cands[0]
+
+    all_bg = set()
+    for c in cands:
+        m = _candidate_metrics(c, duration_ms)
+        all_bg |= m["bigrams"]
+    scored = []
+    for c in cands:
+        m = _candidate_metrics(c, duration_ms, all_bg)
+        scored.append((c, m))
+
+    valid = [(c, m) for c, m in scored if m["timing_ok"]]
+    if not valid:
+        valid = scored
+
+    max_cov = max(m["main_cov"] for _, m in valid)
+    pool = [(c, m) for c, m in valid
+            if m["main_cov"] >= max_cov - _COMPARE_DROP_GAP]
+    if len(pool) > 1:
+        filtered = [(c, m) for c, m in pool if m["main_cov"] >= _COMPARE_MIN_COVERAGE]
+        if filtered:
+            pool = filtered
+
+    best_c, best_m = pool[0]
+    for c, m in pool[1:]:
+        if _is_better_candidate(m, best_m):
+            best_c, best_m = c, m
+
+    try:
+        logging.info("歌词库比对: %s（%d 个候选）", ", ".join(
+            "%s cov=%.2f bg=%d word=%.2f agent=%d trans=%d%s" % (
+                m["source_key"], m["main_cov"], m["bg_count"], m["word_ratio"],
+                m["agent_count"], m["trans_count"],
+                "" if m["timing_ok"] else " timing=bad")
+            for _, m in scored), len(scored))
+        logging.info("歌词库比对选中: %s | %s | %d 行", best_c.get("source"),
+                     best_m.get("source_key"), len(best_c.get("lines") or []))
+    except Exception:
+        pass
+    return best_c
+
+
+def _invoke_source_safe(key, title, artist, artist_disp, duration_s, album, should_continue):
+    try:
+        return _invoke_source(key, title, artist, artist_disp, duration_s, album,
+                              should_continue=should_continue), True, None
+    except Exception as e:
+        return None, False, e
+
+
+def _fetch_compare(title, artist_disp, dur_s, album, keys, should_continue=None):
+    """并行抓取全部已选歌词库，并用 pick_most_complete 选最全的一份。"""
+    keys = tuple(keys)
+    if not keys:
+        return None
+    ex = ThreadPoolExecutor(max_workers=min(5, len(keys)), thread_name_prefix="lyrics-src")
+    futs = {}
+    try:
+        for k in keys:
+            futs[ex.submit(_invoke_source_safe, k, title, artist_disp, artist_disp,
+                           dur_s, album, should_continue)] = k
+        done = set()
+        deadline = time.monotonic() + _COMPARE_TIMEOUT_S
+        while len(done) < len(futs):
+            if should_continue is not None and not should_continue():
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            d, _ = wait(set(futs) - done, timeout=remaining, return_when=FIRST_COMPLETED)
+            if not d:
+                break
+            done.update(d)
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    if should_continue is not None and not should_continue():
+        return None
+
+    candidates = []
+    responded = False
+    last_err = None
+    for fut in done:
+        try:
+            cand, ok, err = fut.result()
+        except Exception as e:
+            cand, ok, err = None, False, e
+        if ok:
+            responded = True
+        elif err is not None:
+            last_err = err
+            logging.debug("歌词库 %s 抓取异常: %r", futs.get(fut), err)
+        if cand:
+            candidates.append(cand)
+
+    # 官方 TTML 无本地参照时会暂存候选：拿到其他来源歌词后做后置文本校验
+    if "apple" in keys and not any(c.get("source_key") == "apple" for c in candidates):
+        ref = max(candidates, key=lambda c: _candidate_metrics(c, 0).get("main_chars", 0),
+                  default=None)
+        if ref:
+            oc = _normalize_candidate(_verify_pending_apple(title, artist_disp, ref["lines"]),
+                                      "apple")
+            if oc:
+                candidates.append(oc)
+
+    if not candidates:
+        if not responded and last_err is not None:
+            raise last_err
+        return None
+    best = pick_most_complete(candidates, duration_ms=(float(dur_s) * 1000.0) if dur_s else 0)
+    return best
+
+
+def fetch_lyrics(title: str, artist: str, duration_ms: float = 0, album: str = "",
+                 should_continue=None, sources=None, compare: bool = False):
+    """返回 {"v", "source", "kind", "lines": [...]}；确无歌词返回 None；网络异常抛出。
+
+    行里可能带 bg=True（背景和声）与 agent/role（演唱人），用于合唱时同时显示两行。
+    sources：启用的歌词库 key 列表（None=全部）；compare=True 时抓取全部已选来源并选最全。
+    should_continue：可选回调，每个源尝试前检查（代际过期时提前中止）。
+    """
+    artist_disp = clean_artist(artist)
+    dur_s = (duration_ms / 1000.0) if duration_ms else None
+    keys = normalize_sources(sources)
+    sig = config_signature(keys, compare)
+    res = None
+
+    if compare and len(keys) > 1:
+        res = _fetch_compare(title, artist_disp, dur_s, album, keys, should_continue)
+    else:
+        responded = False
+        last_err = None
+        for key in keys:
+            if should_continue is not None and not should_continue():
+                return None
+            try:
+                r = _invoke_source(key, title, artist, artist_disp, dur_s, album,
+                                   should_continue=should_continue)
+                responded = True
+                if r:
+                    res = r
+                    break
+            except Exception as e:  # 单个源失败换下一个
+                last_err = e
+        if res is None:
+            if not responded and last_err is not None:
+                raise last_err
+            if keys == ("apple",):
+                # 用户只选了官方歌词库：官方内存 TTML 必须有文本参照才能防错配，
+                # 这里临时借其他歌词库取参照文本做校验，校验通过仍只返回官方结果。
+                res = _recover_apple_only(title, artist, artist_disp, dur_s, album,
+                                          should_continue)
+            if res is None:
+                return None
+        # 官方源无本地参照时暂存过候选：拿到回退源歌词后做一次后置校验
+        if res.get("source_key") != "apple" and "apple" in keys:
+            official = _normalize_candidate(
+                _verify_pending_apple(title, artist_disp, res.get("lines") or []), "apple")
+            if official:
+                res = official
+
+    if not res or not res.get("lines"):
+        return None
+    return {
+        "v": CACHE_VERSION,
+        "source": res.get("source") or SOURCE_LABELS.get(res.get("source_key"), ""),
+        "kind": res.get("kind") or "word",
+        "lines": res["lines"],
+        "source_key": res.get("source_key") or _source_key_of(res.get("source")),
+        "cfg_sig": sig,
+    }
 
 
 # ---------------------------------------------------------------- 缓存
@@ -1202,13 +1554,20 @@ def cache_path(title: str, artist: str):
     return config.LYRICS_DIR / f"{cache_key(title, artist)}.json"
 
 
-def load_cache(title: str, artist: str):
+def load_cache(title: str, artist: str, require_sig: str | None = None):
     try:
         p = cache_path(title, artist)
         if p.exists():
             d = json.loads(p.read_text("utf-8"))
             if (isinstance(d, dict) and d.get("lines") and not d.get("not_found")
                     and d.get("v") == CACHE_VERSION):
+                if require_sig is not None:
+                    cached_sig = d.get("cfg_sig")
+                    # 旧版缓存没有 cfg_sig：仅在当前配置就是默认「全选+不比对」时兼容
+                    if cached_sig != require_sig:
+                        default_sig = config_signature(None, False)
+                        if not (cached_sig is None and require_sig == default_sig):
+                            return None
                 return d
     except Exception:
         pass
