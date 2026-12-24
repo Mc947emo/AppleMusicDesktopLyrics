@@ -42,6 +42,9 @@ MAGIC_OFF = 0x38
 MAX_EXTRAP_S = 1.8            # 无新样本时最多外推 1.8 秒（正常约每 1.02 秒来一批样本）
 POLL_INTERVAL = 0.02
 REATTACH_EVERY = 2.0
+TB_LOCK_CONFIRM_N = 2         # 连续 2 个同 tb 样本才锁定主播放 timebase
+TB_SWITCH_STALE_S = 1.5       # 锁定 tb 静默超过此时长才允许切换
+TB_SWITCH_CONFIRM_N = 2       # 新 tb 连续 2 个样本才切换
 
 # hook 代码模板（keystone 预编译，长度 117）：
 #   mov rax, TRAMP ; call rax ; ... QPC ... ; mov rdx, DATA ; 写 seq/qpc/value/timescale/flags/epoch/tb
@@ -301,6 +304,13 @@ class InternalClock:
         self._qpc = 0
         self._seq = 0
         self._seen = 0
+        # 播放 timebase 锁定：CMTimebaseGetTime 是公共导出，需忽略其他 CMTimebase 的调用样本
+        self._tb_lock = None
+        self._tb_last_t = 0.0
+        self._tb_pending = None
+        self._tb_pending_n = 0
+        self._tb_switch = None
+        self._tb_switch_n = 0
         self._smtc_status = ""
         # 连接状态
         self._h = None
@@ -391,13 +401,21 @@ class InternalClock:
                     continue
                 seq, q, val, ts, flags, epoch, tb, magic = struct.unpack_from("<QQqQQqQI", raw, 0)
                 if seq != self._seq:
-                    self._on_sample(seq, q, val, ts, flags)
+                    self._on_sample(seq, q, val, ts, flags, tb)
                 self._stop_evt.wait(POLL_INTERVAL)
         finally:
             # 单一所有者清理：无论正常停止还是异常退出，都由本线程恢复入口/关句柄
             self._cleanup(detach_target=True)
 
-    def _on_sample(self, seq, q, val, ts, flags):
+    def _reset_timebase_lock(self):
+        self._tb_lock = None
+        self._tb_last_t = 0.0
+        self._tb_pending = None
+        self._tb_pending_n = 0
+        self._tb_switch = None
+        self._tb_switch_n = 0
+
+    def _on_sample(self, seq, q, val, ts, flags, tb=0):
         if ts == 0 or (flags & 1) == 0:      # kCMTimeFlags_Valid
             return
         pos_s = val / float(ts)
@@ -405,6 +423,44 @@ class InternalClock:
             return
         if pos_s < 0:
             pos_s = 0.0
+        now = time.monotonic()
+        if self._tb_lock is None:
+            # 未锁定：等待同一 tb 连续出现，避免先来的零散错误 timebase 抢占
+            if tb == self._tb_pending:
+                self._tb_pending_n += 1
+            else:
+                self._tb_pending = tb
+                self._tb_pending_n = 1
+            if self._tb_pending_n < TB_LOCK_CONFIRM_N:
+                return
+            self._tb_lock = tb
+            self._tb_last_t = now
+            self._tb_pending = None
+            self._tb_pending_n = 0
+            logging.info("内部时钟：锁定 timebase 0x%X", tb)
+        elif tb == self._tb_lock:
+            self._tb_last_t = now
+            self._tb_switch = None
+            self._tb_switch_n = 0
+        else:
+            # 其他 tb 的样本默认忽略；只有锁定 tb 已静默超过阈值，才允许新 tb 连续确认后接管
+            if now - self._tb_last_t < TB_SWITCH_STALE_S:
+                self._tb_switch = None
+                self._tb_switch_n = 0
+                return
+            if tb == self._tb_switch:
+                self._tb_switch_n += 1
+            else:
+                self._tb_switch = tb
+                self._tb_switch_n = 1
+            if self._tb_switch_n < TB_SWITCH_CONFIRM_N:
+                return
+            logging.warning("内部时钟：timebase 切换 0x%X -> 0x%X（原 tb 超过 %.1fs 无样本）",
+                            self._tb_lock, tb, TB_SWITCH_STALE_S)
+            self._tb_lock = tb
+            self._tb_last_t = now
+            self._tb_switch = None
+            self._tb_switch_n = 0
         with self._lock:
             self._seen += 1
             self._has_sample = True
@@ -420,6 +476,7 @@ class InternalClock:
             self._has_sample = False
             self._seq = 0
             self._seen = 0
+        self._reset_timebase_lock()
         self._last_attach_try = 0.0
         self._last_err = ""
 
@@ -473,6 +530,7 @@ class InternalClock:
                     self._we_installed = False
                     self._has_sample = False
                     self._seen = 0
+                    self._reset_timebase_lock()
                     initial = struct.unpack_from("<Q", d, 0)[0]
                     self._seq = initial   # 跳过历史样本
                     self._set_state("已连接 pid=%d（复用已有挂接，共享块 0x%X）" % (pid, blk), log=True)
@@ -560,6 +618,7 @@ class InternalClock:
             self._has_sample = False
             self._seq = 0
             self._seen = 0
+            self._reset_timebase_lock()
             self._set_state("已连接 pid=%d（%s RVA=0x%X，共享块 0x%X）" % (pid, EXPORT_NAME, exp_rva, blk), log=True)
         except Exception:
             if not handed_over:

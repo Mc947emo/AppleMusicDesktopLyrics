@@ -36,6 +36,7 @@ def newov(vertical=True, ltr=False):
     o._v_fix_key = None; o._v_fix_w = 0; o._v_fix_h = 0
     o._v_font_cache = {}
     o._locked = False; o._hover = False
+    o._vol_open = False; o._vol_drag = False; o._vol_level = 50; o._vol_muted = False
     o._next_title = o._next_artist = ""; o._next_none = False; o._next_tried = False
     o._clock = None
     o._pos_ms = lambda: o._pos
@@ -138,7 +139,80 @@ texts = [(ln["text"], p) for ln, p in at4500]
 check("主槽唱完立即补下一句(不等副槽)", texts[0] == ("主唱C", True))
 check("副槽第二声部保持钉位", texts[1] == ("主唱B", False))
 
-# ---- 9 竖排整块贴歌名列：列序不变（越靠歌名=时间越晚），空余留在最外侧
+# ---- 9 时钟：内部时钟可用时绝不被 SMTC 滞后否决；不可用才回退
+class _FakeClock:
+    def __init__(self, v):
+        self.v = v
+    def get_position_ms(self):
+        return self.v
+
+o = newov()
+o._status = "playing"
+o._anchor_ms = 2900.0          # SMTC 滞后 8.1 秒
+o._anchor_t = time.monotonic()
+o._offset_ms = 0
+o._clock = _FakeClock(11000.0)  # 内部时钟正确
+p_int = LyricsWindow._pos_ms(o)
+check("内部时钟正常时不被SMTC滞后否决", abs(p_int - 11000.0) < 80.0)
+o._clock = _FakeClock(None)
+o._anchor_ms = 2900.0
+o._anchor_t = time.monotonic()
+p_smtc = LyricsWindow._pos_ms(o)
+check("内部时钟不可用时才回退SMTC", 2880.0 <= p_smtc <= 3050.0)
+
+import amclock as ac
+clk = ac.InternalClock()
+q0 = ac.qpc_now()
+clk._on_sample(1, q0, 10_000_000_000, 1_000_000_000, 1, 0xAAA)
+check("单帧未锁定不采用", not clk._has_sample and clk._tb_lock is None)
+clk._on_sample(2, q0, 11_000_000_000, 1_000_000_000, 1, 0xAAA)
+check("连续同tb锁定并采用", clk._has_sample and clk._tb_lock == 0xAAA and clk.sample_count() == 1)
+clk._on_sample(3, q0, 75_000_000_000, 1_000_000_000, 1, 0xBBB)
+check("其他timebase样本被忽略", clk._tb_lock == 0xAAA and clk.sample_count() == 1 and abs(clk._pos_s - 11.0) < 0.01)
+clk._tb_last_t -= 2.0
+clk._on_sample(4, q0, 20_000_000_000, 1_000_000_000, 1, 0xBBB)
+check("锁定tb静默后单帧不切换", clk._tb_lock == 0xAAA and clk.sample_count() == 1)
+clk._on_sample(5, q0, 20_500_000_000, 1_000_000_000, 1, 0xBBB)
+check("锁定tb静默后新tb连续样本接管", clk._tb_lock == 0xBBB and clk.sample_count() == 2)
+
+# ---- 9.5 多窗口识别：迷你播放器更大时仍须锁定主窗口
+import amwindow as aw
+_orig_list = aw.list_app_windows
+try:
+    aw.list_app_windows = lambda pid=None: [
+        {"hwnd": 111, "title": "迷你播放程序", "visible": True, "minimized": False, "area": 60000},
+        {"hwnd": 222, "title": "Apple Music", "visible": True, "minimized": True, "area": 4000},
+    ]
+    check("多窗口时find_main_window选中主窗口", aw.find_main_window() == 222)
+    check("多窗口时find_mini_window选中迷你播放器", aw.find_mini_window() == 111)
+finally:
+    aw.list_app_windows = _orig_list
+
+# ---- 9.6 悬停控制条：队列 / 上一首 / 播放 / 下一首 / 音量 顺序与音量滑块
+o = newov()
+o.width = lambda: 640
+o.height = lambda: 420
+o.update = lambda: None
+class _Sig:
+    def __init__(self): self.vals = []
+    def emit(self, v): self.vals.append(v)
+o.volume_changed = _Sig()
+o._hover = True
+o._locked = False
+pill, rects = o._ctrl_layout()
+check("控制条五个按钮", len(rects) == 5)
+check("控制条顺序正确", list(o.CTRL_IDS) == ["queue", "prev", "toggle", "next", "volume"])
+check("五键都能命中", all(o._hit_ctrl(r.center()) == i for i, r in enumerate(rects)))
+panel = o._vol_panel_rect()
+tr = o._vol_track_rect()
+o._vol_open = True
+check("音量面板在窗口内", panel.left() >= 0 and panel.right() <= o.width() and panel.top() >= 0)
+check("音量面板可命中", o._hit_vol_panel(panel.center()))
+o._set_vol_from_x(tr.left())
+o._set_vol_from_x(tr.right())
+check("音量滑块映射到0-100", o.volume_changed.vals == [0, 100] and o._vol_level == 100)
+
+# ---- 10 竖排整块贴歌名列：列序不变（越靠歌名=时间越晚），空余留在最外侧
 class _DummyPainter:
     def save(self): pass
     def restore(self): pass

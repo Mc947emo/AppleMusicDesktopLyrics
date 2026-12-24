@@ -38,6 +38,8 @@ SWP_SHOWWINDOW = 0x0040
 
 MAIN_CLASS = "WinUIDesktopWin32WindowClass"
 MAIN_TITLE = "Apple Music"
+MINI_TITLES = {"迷你播放程序", "迷你播放器", "Mini Player", "MiniPlayer"}
+NON_APP_TITLES = {"", "WinUI Desktop"}
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
@@ -235,13 +237,17 @@ def restore_foreground(prev_hwnd, only_if_pid: int | None = None) -> bool:
     return force_foreground(prev_hwnd)
 
 
-def find_main_window(pid: int | None = None):
-    """返回 Apple Music 主窗口 HWND（隐藏/最小化状态也能找到）；未运行返回 None。"""
+def list_app_windows(pid: int | None = None) -> list[dict]:
+    """列出 Apple Music 的全部应用顶层窗口（主窗口 + 迷你播放程序）。
+
+    同一进程里主窗口和迷你播放器都是 WinUIDesktopWin32WindowClass；隐藏/恢复必须
+    逐个窗口处理，否则只会隐藏其中一个。名称为 WinUI Desktop 的隐藏辅助窗口排除。
+    """
     if pid is None:
         pid = find_process_pid("AppleMusic.exe")
     if not pid:
-        return None
-    best = [None, 0]
+        return []
+    out = []
 
     def _cb(hwnd, _lp):
         try:
@@ -253,15 +259,18 @@ def find_main_window(pid: int | None = None):
             title = ctypes.create_unicode_buffer(256)
             user32.GetClassNameW(hwnd, cls, 128)
             user32.GetWindowTextW(hwnd, title, 256)
-            if cls.value != MAIN_CLASS and title.value != MAIN_TITLE:
-                return True
-            if title.value == "WinUI Desktop":
+            if cls.value != MAIN_CLASS or title.value in NON_APP_TITLES:
                 return True
             r = wintypes.RECT()
             user32.GetWindowRect(hwnd, ctypes.byref(r))
             area = max(0, r.right - r.left) * max(0, r.bottom - r.top)
-            if area > best[1]:
-                best[0], best[1] = int(hwnd), area
+            out.append({
+                "hwnd": int(hwnd),
+                "title": title.value,
+                "visible": bool(user32.IsWindowVisible(hwnd)),
+                "minimized": bool(user32.IsIconic(hwnd)),
+                "area": area,
+            })
         except Exception:
             pass
         return True
@@ -269,8 +278,36 @@ def find_main_window(pid: int | None = None):
     try:
         user32.EnumWindows(_EnumProc(_cb), 0)
     except Exception:
+        return []
+    return out
+
+
+def find_main_window(pid: int | None = None):
+    """返回 Apple Music 主窗口 HWND（隐藏/最小化状态也能找到）；未运行返回 None。
+
+    不能按窗口面积挑：主窗口最小化/隐藏时面积为 0 或图标尺寸，而「迷你播放程序」
+    反而更大。优先精确匹配 title="Apple Music"，再排除迷你播放器标题。
+    """
+    wins = list_app_windows(pid)
+    if not wins:
         return None
-    return best[0]
+    exact = [w for w in wins if w["title"] == MAIN_TITLE]
+    if exact:
+        return max(exact, key=lambda w: w["area"])["hwnd"]
+    non_mini = [w for w in wins if w["title"] not in MINI_TITLES and "迷你" not in w["title"]
+               and "mini" not in w["title"].lower()]
+    if non_mini:
+        return max(non_mini, key=lambda w: w["area"])["hwnd"]
+    return max(wins, key=lambda w: w["area"])["hwnd"]
+
+
+def find_mini_window(pid: int | None = None):
+    """返回迷你播放程序窗口 HWND；未打开返回 None。"""
+    for w in list_app_windows(pid):
+        t = w["title"]
+        if t in MINI_TITLES or "迷你" in t or "mini" in t.lower():
+            return w["hwnd"]
+    return None
 
 
 def is_window_visible(hwnd) -> bool:
@@ -281,12 +318,36 @@ def is_minimized(hwnd) -> bool:
     return bool(hwnd and user32.IsIconic(hwnd))
 
 
-def hide_main_window(hwnd=None) -> bool:
-    hwnd = hwnd or find_main_window()
-    if not hwnd:
+def any_window_visible_excluding_temp(pid: int | None = None) -> bool:
+    """是否有 Apple Music 应用窗口可见（排除读队列时的临时最小化显示）。"""
+    for w in list_app_windows(pid):
+        if w["visible"] and not is_temp_revealed(w["hwnd"]):
+            return True
+    return False
+
+
+def hide_app_windows(hwnd=None) -> bool:
+    """隐藏 Apple Music 的全部应用窗口（主窗口 + 迷你播放程序）。"""
+    wins = list_app_windows()
+    targets = [w["hwnd"] for w in wins]
+    if hwnd and int(hwnd) not in targets and user32.IsWindow(hwnd):
+        targets.append(int(hwnd))
+    if not targets:
         return False
-    user32.ShowWindow(hwnd, SW_HIDE)
-    return not is_window_visible(hwnd)
+    for h in targets:
+        if is_window_visible(h):
+            user32.ShowWindow(h, SW_HIDE)
+    # WinUI 有时需要第二次 SW_HIDE 才真正生效
+    for h in targets:
+        if is_window_visible(h):
+            time.sleep(0.02)
+            user32.ShowWindow(h, SW_HIDE)
+    return not any(is_window_visible(h) for h in targets)
+
+
+def hide_main_window(hwnd=None) -> bool:
+    """兼容旧调用：隐藏 Apple Music 所有应用窗口。"""
+    return hide_app_windows(hwnd)
 
 
 def begin_temp_reveal(hwnd=None):

@@ -72,14 +72,6 @@ VERT_COL_GAP_RATIO = 0.42  # 列与列之间的间距 = 字号 × 该比例
 VERT_CELL_GAP_RATIO = 0.10  # 竖排字与字最小垂直间距（预留描边外扩，防视觉重叠）
 VERT_MARGIN = 18.0         # 竖排窗口四周留白
 VERT_FACTOR = 1.0 + WORD_SUNG_SCALE + WORD_BOUNCE_SCALE   # 竖排槽位预留峰值缩放
-# 内部时钟交叉校验：与 SMTC 估算偏差超过 DIVERGE 判为锁错时间基（回退 SMTC），
-# 偏差收敛到 RECONVERGE 以内再恢复内部时钟。SMTC 轮询约 1s，阈值留足余量。
-CLOCK_DIVERGE_MS = 3000.0
-CLOCK_RECONVERGE_MS = 1200.0
-CLOCK_SMTC_FRESH_S = 2.0     # SMTC 原始时间轴超过此时长未刷新则暂停交叉校验（纯外推不可当真值）
-CLOCK_BAD_CONFIRM_S = 0.4    # 偏差超阈值需持续此时长才判 distrust（防 seek/切歌单帧误判）
-CLOCK_GOOD_CONFIRM_S = 0.8   # 收敛需持续此时长才恢复内部时钟
-CLOCK_GOOD_DRIFT_MS = 400.0  # 收敛窗口内偏差漂移上限（静止错钟被真值穿过时偏差会持续变化）
 # CJK 显式区间（含日文假名/扩展A/兼容表意/扩展B+），用于判定是否按字弹跳
 _CJK_RANGES = ((0x3040, 0x30FF), (0x3400, 0x4DBF), (0x4E00, 0x9FFF),
                (0xF900, 0xFAFF), (0x20000, 0x2FFFF))
@@ -98,7 +90,8 @@ class LyricsWindow(QWidget):
     settings_dirty = Signal()
     lock_toggled = Signal(bool)
     font_step = Signal(int)
-    control_clicked = Signal(str)   # "prev" / "toggle" / "next"（鼠标悬停迷你控制条）
+    control_clicked = Signal(str)   # "queue" / "prev" / "toggle" / "next" / "volume"（鼠标悬停迷你控制条）
+    volume_changed = Signal(int)    # 用户在音量滑块/滚轮调到的系统音量（0-100）
 
     def __init__(self, settings: dict, parent=None):
         super().__init__(parent)
@@ -120,11 +113,6 @@ class LyricsWindow(QWidget):
         self._anchor_t = time.monotonic()
         self._offset_ms = 0
         self._clock = None   # InternalClock；提供 get_position_ms()，None 时回退 SMTC 估计
-        self._clock_distrust = False  # 内部时钟与 SMTC 偏差过大时置位，回退 SMTC
-        self._smtc_raw_t = time.monotonic()  # SMTC 原始时间轴最近一次刷新的 monotonic 时刻
-        self._clk_bad_since = None   # 偏差超阈值的起始时刻（连续确认用）
-        self._clk_good_since = None  # 偏差收敛的起始时刻（连续确认用）
-        self._clk_good_dev0 = 0.0    # 收敛窗口起始偏差（防静止错钟被真值穿过时误恢复）
 
         self._mode = "idle"      # idle / loading / notfound / error / ready
         # 每行 dict：{t, e, text, tr, w, bg, agent, role}
@@ -148,6 +136,10 @@ class LyricsWindow(QWidget):
         self._hover = False
         self._hover_btn = -1
         self._pressed_btn = None
+        self._vol_open = False
+        self._vol_drag = False
+        self._vol_level = 50
+        self._vol_muted = False
         self.setMouseTracking(True)
 
         # 分辨率 / 缩放变化恢复与绘制看门狗
@@ -350,6 +342,8 @@ class LyricsWindow(QWidget):
             self._apply_click_through(locked)
             return
         self._locked = locked
+        self._vol_open = False
+        self._vol_drag = False
         self.settings["locked"] = locked
         was_visible = self.isVisible()
         self._apply_flags()
@@ -384,7 +378,7 @@ class LyricsWindow(QWidget):
                 hw = hc["width"] if hc else 0.0
                 need = (sum(c["width"] for c in cols) + cg * max(0, len(cols) - 1)
                         + hw + (cg if hc and cols else 0.0) + VERT_MARGIN * 2)
-                w0 = max(w0, need)
+                w0 = max(w0, need, 190.0)
                 self._v_fix_w = max(120, min(w0, avail.width() - 40))
                 self._v_fix_h = h0
             return self._v_fix_w, self._v_fix_h
@@ -687,10 +681,6 @@ class LyricsWindow(QWidget):
             self._duration_ms = float(st.get("duration_ms", 0.0) or 0.0)
             self._anchor_ms = float(st.get("position_ms", 0.0))
             self._anchor_t = float(st.get("ts", time.monotonic()))
-            self._smtc_raw_t = float(st.get("raw_change_ts", time.monotonic()))
-            # 切歌只清零连续确认计数，不强制清 distrust（内部若仍锁错应保持回退）
-            self._clk_bad_since = None
-            self._clk_good_since = None
             self._lines = []
             self._times = []
             self.clear_next_song()
@@ -712,7 +702,6 @@ class LyricsWindow(QWidget):
             self._duration_ms = dur
         self._anchor_ms = float(st.get("position_ms", 0.0))
         self._anchor_t = float(st.get("ts", time.monotonic()))
-        self._smtc_raw_t = float(st.get("raw_change_ts", self._smtc_raw_t))
         self.update()
 
     # ------------------------------------------------------------ 时间同步
@@ -721,75 +710,18 @@ class LyricsWindow(QWidget):
         """设置 Apple Music 内部时钟源（amclock.InternalClock）。"""
         self._clock = clock
 
-    def clock_trusted(self) -> bool:
-        """内部时钟当前是否被信任（供托盘菜单显示真实时钟模式）。"""
-        return not self._clock_distrust
-
     def _pos_ms(self) -> float:
-        now = time.monotonic()
-        # SMTC 估算（Apple Music 自报位置 + 轮询间隔内外推），作为交叉校验基准
-        smtc = self._anchor_ms
-        if self._status == "playing":
-            smtc += (now - self._anchor_t) * 1000.0
+        # 内部播放时钟是唯一权威位置；SMTC 只在其不可用（None）时兜底估算，不做偏差否决。
         pos = None
         if self._clock is not None:
             try:
                 pos = self._clock.get_position_ms()
             except Exception:
                 pos = None
-        if pos is not None:
-            # SMTC 原始时间轴长期未刷新时估算只是纯外推，不能当真值否决内部时钟；
-            # 保持当前信任状态（已判错则继续回退），不做翻转，并清空确认计时防过期基线。
-            fresh = (now - self._smtc_raw_t) <= CLOCK_SMTC_FRESH_S
-            if not fresh:
-                self._clk_bad_since = None
-                self._clk_good_since = None
-                if self._clock_distrust:
-                    pos = None
-            else:
-                dev = pos - smtc
-                if not self._clock_distrust:
-                    if abs(dev) > CLOCK_DIVERGE_MS:
-                        # 连续确认：单帧大偏差（seek/切歌瞬间）不立即翻转，
-                        # 可疑期间仍用内部时钟，避免回跳旧位置
-                        if self._clk_bad_since is None:
-                            self._clk_bad_since = now
-                        elif now - self._clk_bad_since >= CLOCK_BAD_CONFIRM_S:
-                            self._clock_distrust = True
-                            self._clk_good_since = None
-                            logging.warning("内部时钟与 SMTC 偏差 %.1fs 持续 %.1fs，判为锁错时间基，回退 SMTC",
-                                            abs(dev) / 1000.0, now - self._clk_bad_since)
-                            pos = None
-                    else:
-                        self._clk_bad_since = None
-                else:
-                    if abs(dev) <= CLOCK_RECONVERGE_MS:
-                        if self._clk_good_since is None:
-                            self._clk_good_since = now
-                            self._clk_good_dev0 = dev
-                        elif now - self._clk_good_since >= CLOCK_GOOD_CONFIRM_S:
-                            if abs(dev - self._clk_good_dev0) <= CLOCK_GOOD_DRIFT_MS:
-                                # 连续收敛且偏差不随播放漂移：防静止错钟被真值穿过时误恢复
-                                self._clock_distrust = False
-                                self._clk_bad_since = None
-                                self._clk_good_since = None
-                                logging.info("内部时钟与 SMTC 收敛，恢复内部时钟")
-                            else:
-                                # 漂移超阈：以当前偏差重新起窗，避免基线冻结导致永远无法恢复
-                                self._clk_good_since = now
-                                self._clk_good_dev0 = dev
-                                pos = None
-                        else:
-                            pos = None
-                    else:
-                        self._clk_good_since = None
-                        pos = None
-        else:
-            # 内部时钟暂时无样本：清空确认计时，恢复样本后重新起窗
-            self._clk_bad_since = None
-            self._clk_good_since = None
         if pos is None:
-            pos = smtc
+            pos = self._anchor_ms
+            if self._status == "playing":
+                pos += (time.monotonic() - self._anchor_t) * 1000.0
         pos += float(self._offset_ms)
         if pos < 0:
             pos = 0.0
@@ -1701,18 +1633,20 @@ class LyricsWindow(QWidget):
 
     # ------------------------------------------------------------ 悬停迷你控制条
 
-    CTRL_W = 32.0
+    CTRL_W = 30.0
     CTRL_H = 26.0
-    CTRL_GAP = 4.0
+    CTRL_GAP = 3.0
     CTRL_PAD = 6.0
+    CTRL_IDS = ("queue", "prev", "toggle", "next", "volume")
 
     def _ctrl_layout(self):
-        total_w = self.CTRL_PAD * 2 + self.CTRL_W * 3 + self.CTRL_GAP * 2
-        x0 = (self.width() - total_w) / 2.0
+        n = len(self.CTRL_IDS)
+        total_w = self.CTRL_PAD * 2 + self.CTRL_W * n + self.CTRL_GAP * (n - 1)
+        x0 = max(4.0, (self.width() - total_w) / 2.0)
         y0 = self.height() - self.CTRL_H - 5.0
         pill = QRectF(x0, y0, total_w, self.CTRL_H)
         rects = [QRectF(x0 + self.CTRL_PAD + i * (self.CTRL_W + self.CTRL_GAP), y0, self.CTRL_W, self.CTRL_H)
-                 for i in range(3)]
+                 for i in range(n)]
         return pill, rects
 
     def _ctrl_visible(self) -> bool:
@@ -1728,10 +1662,99 @@ class LyricsWindow(QWidget):
                 return i
         return -1
 
+    def _vol_panel_rect(self) -> QRectF:
+        pill, _ = self._ctrl_layout()
+        w, h = 156.0, 30.0
+        x0 = max(4.0, min(pill.center().x() - w / 2.0, self.width() - w - 4.0))
+        y0 = max(4.0, pill.top() - h - 6.0)
+        return QRectF(x0, y0, w, h)
+
+    def _vol_track_rect(self) -> QRectF:
+        panel = self._vol_panel_rect()
+        return QRectF(panel.left() + 30.0, panel.center().y() - 2.5, panel.width() - 42.0, 5.0)
+
+    def _hit_vol_panel(self, pos) -> bool:
+        return bool(self._vol_open and self._ctrl_visible() and self._vol_panel_rect().contains(pos))
+
+    def _set_vol_from_x(self, x: float, emit: bool = True) -> None:
+        tr = self._vol_track_rect()
+        pct = int(round(max(0.0, min(1.0, (x - tr.left()) / max(1.0, tr.width()))) * 100.0))
+        if pct != self._vol_level or self._vol_muted:
+            self._vol_level = pct
+            self._vol_muted = False
+            if emit:
+                self.volume_changed.emit(pct)
+        self.update()
+
+    def toggle_volume_popup(self) -> None:
+        if not self._ctrl_visible():
+            return
+        self._vol_open = not self._vol_open
+        self._vol_drag = False
+        self.update()
+
+    def set_volume(self, level: int, muted: bool | None = None) -> None:
+        try:
+            self._vol_level = max(0, min(100, int(level)))
+        except Exception:
+            pass
+        if muted is not None:
+            self._vol_muted = bool(muted)
+        if self._vol_open:
+            self.update()
+
+    def _draw_volume_panel(self, p: QPainter) -> None:
+        panel = self._vol_panel_rect()
+        tr = self._vol_track_rect()
+        p.save()
+        p.setPen(QPen(QColor(255, 255, 255, 30), 1))
+        p.setBrush(C_PILL_BG)
+        p.drawRoundedRect(panel, panel.height() / 2.0, panel.height() / 2.0)
+
+        # 左侧小喇叭
+        cx, cy = panel.left() + 17.0, panel.center().y()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(C_ICON)
+        sp = QPainterPath()
+        sp.moveTo(cx - 6.0, cy - 2.2)
+        sp.lineTo(cx - 3.5, cy - 2.2)
+        sp.lineTo(cx - 0.2, cy - 5.2)
+        sp.lineTo(cx - 0.2, cy + 5.2)
+        sp.lineTo(cx - 3.5, cy + 2.2)
+        sp.lineTo(cx - 6.0, cy + 2.2)
+        sp.closeSubpath()
+        p.drawPath(sp)
+        if self._vol_muted or self._vol_level <= 0:
+            p.setPen(QPen(C_ICON, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(cx + 2.5, cy - 3.0), QPointF(cx + 6.5, cy + 3.0))
+            p.drawLine(QPointF(cx + 6.5, cy - 3.0), QPointF(cx + 2.5, cy + 3.0))
+        else:
+            p.setPen(QPen(C_ICON, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawArc(QRectF(cx + 0.8, cy - 3.0, 4.5, 6.0), -55 * 16, 110 * 16)
+            if self._vol_level >= 55:
+                p.drawArc(QRectF(cx + 0.8, cy - 5.2, 7.2, 10.4), -55 * 16, 110 * 16)
+
+        # 滑轨与已选部分
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 55))
+        p.drawRoundedRect(tr, tr.height() / 2.0, tr.height() / 2.0)
+        frac = max(0.0, min(1.0, self._vol_level / 100.0))
+        if frac > 0:
+            fr = QRectF(tr.left(), tr.top(), tr.width() * frac, tr.height())
+            p.setBrush(C_ICON)
+            p.drawRoundedRect(fr, tr.height() / 2.0, tr.height() / 2.0)
+        kx = tr.left() + tr.width() * frac
+        p.setBrush(C_ICON)
+        p.drawEllipse(QPointF(kx, tr.center().y()), 5.0, 5.0)
+        p.restore()
+
     def _draw_controls_if_hover(self, p: QPainter):
         if not self._ctrl_visible():
             return
         pill, rects = self._ctrl_layout()
+        if self._vol_open:
+            self._draw_volume_panel(p)
         p.save()
         p.setPen(QPen(QColor(255, 255, 255, 26), 1))
         p.setBrush(C_PILL_BG)
@@ -1748,18 +1771,51 @@ class LyricsWindow(QWidget):
         cx, cy = r.center().x(), r.center().y()
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(C_ICON)
-        if idx == 1 and self._status == "playing":
+        if idx == 2 and self._status == "playing":
             # 暂停：两条竖条
             p.drawRoundedRect(QRectF(cx - 6.5, cy - 6.5, 4.2, 13.0), 1.2, 1.2)
             p.drawRoundedRect(QRectF(cx + 2.3, cy - 6.5, 4.2, 13.0), 1.2, 1.2)
             return
+        if idx == 0:
+            # 播放队列：三条列表线 + 小三角
+            for yy, ww in ((-4.6, 9.0), (0.0, 5.5), (4.6, 7.5)):
+                p.drawRoundedRect(QRectF(cx - 8.2, cy + yy - 1.0, ww, 2.0), 1.0, 1.0)
+            qp = QPainterPath()
+            qp.moveTo(cx + 2.6, cy - 3.4)
+            qp.lineTo(cx + 2.6, cy + 3.4)
+            qp.lineTo(cx + 7.6, cy)
+            qp.closeSubpath()
+            p.drawPath(qp)
+            return
+        if idx == 4:
+            # 音量喇叭 + 声波
+            sp = QPainterPath()
+            sp.moveTo(cx - 7.2, cy - 2.5)
+            sp.lineTo(cx - 4.4, cy - 2.5)
+            sp.lineTo(cx - 0.8, cy - 6.0)
+            sp.lineTo(cx - 0.8, cy + 6.0)
+            sp.lineTo(cx - 4.4, cy + 2.5)
+            sp.lineTo(cx - 7.2, cy + 2.5)
+            sp.closeSubpath()
+            p.drawPath(sp)
+            if self._vol_muted or self._vol_level <= 0:
+                p.setPen(QPen(C_ICON, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(cx + 2.6, cy - 3.2), QPointF(cx + 7.4, cy + 3.2))
+                p.drawLine(QPointF(cx + 7.4, cy - 3.2), QPointF(cx + 2.6, cy + 3.2))
+            else:
+                p.setPen(QPen(C_ICON, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawArc(QRectF(cx + 0.6, cy - 3.4, 5.2, 6.8), -55 * 16, 110 * 16)
+                if self._vol_level >= 55:
+                    p.drawArc(QRectF(cx + 0.6, cy - 5.7, 8.2, 11.4), -55 * 16, 110 * 16)
+            return
         path = QPainterPath()
-        if idx == 1:        # 播放
+        if idx == 2:        # 播放
             path.moveTo(cx - 4.2, cy - 6.8)
             path.lineTo(cx - 4.2, cy + 6.8)
             path.lineTo(cx + 7.2, cy)
             path.closeSubpath()
-        elif idx == 0:      # 上一首
+        elif idx == 1:      # 上一首
             p.drawRoundedRect(QRectF(cx - 8.6, cy - 6.0, 2.4, 12.0), 1.0, 1.0)
             path.moveTo(cx + 6.6, cy - 6.4)
             path.lineTo(cx + 6.6, cy + 6.4)
@@ -1793,6 +1849,8 @@ class LyricsWindow(QWidget):
                 if not inside:
                     self._hover_btn = -1
                     self._pressed_btn = None
+                    self._vol_open = False
+                    self._vol_drag = False
                     try:
                         self.unsetCursor()
                     except Exception:
@@ -1811,6 +1869,11 @@ class LyricsWindow(QWidget):
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
+            if self._hit_vol_panel(e.position()):
+                self._vol_drag = True
+                self._set_vol_from_x(e.position().x())
+                e.accept()
+                return
             btn = self._hit_ctrl(e.position())
             if btn >= 0:
                 self._pressed_btn = btn
@@ -1825,6 +1888,10 @@ class LyricsWindow(QWidget):
             e.accept()
 
     def mouseMoveEvent(self, e):
+        if self._vol_drag and (e.buttons() & Qt.MouseButton.LeftButton):
+            self._set_vol_from_x(e.position().x())
+            e.accept()
+            return
         if self._drag_offset is not None and (e.buttons() & Qt.MouseButton.LeftButton):
             self.move(e.globalPosition().toPoint() - self._drag_offset)
             self._moved = True
@@ -1841,11 +1908,16 @@ class LyricsWindow(QWidget):
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self._vol_drag:
+            self._vol_drag = False
+            self._set_vol_from_x(e.position().x())
+            e.accept()
+            return
         if e.button() == Qt.MouseButton.LeftButton and self._pressed_btn is not None:
             btn = self._pressed_btn
             self._pressed_btn = None
             if self._hit_ctrl(e.position()) == btn:
-                self.control_clicked.emit(("prev", "toggle", "next")[btn])
+                self.control_clicked.emit(self.CTRL_IDS[btn])
             self.update()
             e.accept()
             return
@@ -1867,7 +1939,16 @@ class LyricsWindow(QWidget):
             e.accept()
 
     def wheelEvent(self, e):
-        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+        if self._hover_btn == 4 and self._ctrl_visible():
+            delta = 5 if e.angleDelta().y() > 0 else -5
+            nv = max(0, min(100, self._vol_level + delta))
+            if nv != self._vol_level or self._vol_muted:
+                self._vol_level = nv
+                self._vol_muted = False
+                self.volume_changed.emit(nv)
+                self.update()
+            e.accept()
+        elif e.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self.font_step.emit(2 if e.angleDelta().y() > 0 else -2)
             e.accept()
         else:

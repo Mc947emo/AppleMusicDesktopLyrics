@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 import amqueue
 import amwindow
+import audio_volume
 import autostart
 import config
 import lyrics
@@ -257,6 +258,7 @@ class Controller(QObject):
         self._am_hidden = False
         self._am_hidden_pids: set[int] = set()
         self.window.control_clicked.connect(self.on_control_clicked)
+        self.window.volume_changed.connect(self.on_volume_changed)
 
         self.window.track_changed.connect(self.on_track_changed)
         self.window.menu_requested.connect(self.show_menu)
@@ -402,7 +404,7 @@ class Controller(QObject):
                 self.act_am.setEnabled(False)
             else:
                 self.act_am.setEnabled(True)
-                if amwindow.is_window_visible(hwnd):
+                if amwindow.any_window_visible_excluding_temp():
                     self.act_am.setText("隐藏 Apple Music 到后台（继续播放）")
                 else:
                     self.act_am.setText("显示 Apple Music 窗口")
@@ -419,10 +421,7 @@ class Controller(QObject):
             samples = self.clock.sample_count()
             if st.startswith("已连接"):
                 pid_part = st.split(" ")[1].strip("（）") if " " in st else ""
-                if self.window.clock_trusted():
-                    self.act_clock.setText(f"时钟模式：内部时钟（逐字高精度）  {pid_part} · 样本 {samples}")
-                else:
-                    self.act_clock.setText(f"时钟模式：兼容模式（内部时钟校验偏差，已回退 SMTC）  {pid_part}")
+                self.act_clock.setText(f"时钟模式：内部时钟（逐字高精度）  {pid_part} · 样本 {samples}")
             else:
                 short = st
                 if short.startswith("挂接失败"):
@@ -553,8 +552,8 @@ class Controller(QObject):
                              sorted(hits), hwnd, ok)
                 self._mark_am_shown()
                 return
-            # 兜底：窗口被其他方式重新显示（读取下一首时的临时最小化显示不算）
-            if amwindow.is_window_visible(hwnd) and not amwindow.is_temp_revealed(hwnd):
+            # 兜底：任一应用窗口（主窗口或迷你播放程序）重新可见（读取下一首时的临时最小化显示不算）
+            if amwindow.any_window_visible_excluding_temp():
                 logging.info("检测到 Apple Music 窗口重新可见，自动取消隐藏状态")
                 self._mark_am_shown()
         except Exception:
@@ -637,7 +636,43 @@ class Controller(QObject):
 
     def on_control_clicked(self, cmd: str):
         logging.info("悬停控制条: %s", cmd)
-        self.control.send(cmd)
+        if cmd == "queue":
+            self.open_apple_music_window()
+        elif cmd == "volume":
+            self.window.toggle_volume_popup()
+            self.refresh_volume()
+        elif cmd in ("prev", "toggle", "next"):
+            self.control.send(cmd)
+
+    def open_apple_music_window(self):
+        """队列键：直接恢复并前置 Apple Music 主窗口。"""
+        try:
+            hwnd = amwindow.find_main_window()
+            if not hwnd:
+                return
+            ok = amwindow.show_main_window(hwnd)
+            if ok:
+                self._am_hidden = False
+                self._am_hidden_pids = set()
+                logging.info("队列键显示 Apple Music 窗口 0x%X -> %s", hwnd, ok)
+        except Exception as e:
+            logging.warning("队列键打开 Apple Music 窗口失败: %r", e)
+
+    def refresh_volume(self):
+        try:
+            level, muted = audio_volume.get_state()
+            if level is not None:
+                self.window.set_volume(level, muted=muted)
+        except Exception as e:
+            logging.debug("刷新系统音量失败: %r", e)
+
+    def on_volume_changed(self, level: int):
+        try:
+            got, muted = audio_volume.set_volume(level, unmute=True)
+            if got is not None:
+                self.window.set_volume(got, muted=muted)
+        except Exception as e:
+            logging.warning("设置系统音量失败: %r", e)
 
     def toggle_autostart(self, checked=None):
         want = (not autostart.is_enabled()) if checked is None else bool(checked)
@@ -652,11 +687,11 @@ class Controller(QObject):
         hwnd = amwindow.find_main_window()
         if not hwnd:
             return
-        if amwindow.is_window_visible(hwnd):
-            ok = amwindow.hide_main_window(hwnd)
+        if amwindow.any_window_visible_excluding_temp():
+            ok = amwindow.hide_main_window(hwnd)   # 同时隐藏主窗口与迷你播放程序
             self._am_hidden = bool(ok)
             self._am_hidden_pids = amwindow.list_process_ids() if ok else set()
-            logging.info("隐藏 Apple Music 窗口 0x%X -> %s", hwnd, ok)
+            logging.info("隐藏 Apple Music 窗口（全部窗口）0x%X -> %s", hwnd, ok)
             if ok:
                 self.tray.showMessage(
                     version.APP_NAME,
@@ -783,6 +818,7 @@ def run_diag(out_path: str) -> None:
     from pathlib import Path
 
     lines = []
+    lines.append(f"version: {version.VERSION} / {version.PACKAGE_NAME}")
     try:
         from winrt.windows.media.control import (
             GlobalSystemMediaTransportControlsSessionManager as SessionManager,
@@ -832,10 +868,17 @@ def run_diag(out_path: str) -> None:
 
     try:
         import amwindow
+        wins = amwindow.list_app_windows()
         hwnd = amwindow.find_main_window()
-        lines.append(f"amwindow: hwnd={hwnd} visible={amwindow.is_window_visible(hwnd)}")
+        lines.append(f"amwindow: main={hwnd} visible={amwindow.is_window_visible(hwnd)} windows={wins}")
     except Exception as e:
         lines.append(f"amwindow ERROR: {e!r}")
+
+    try:
+        import audio_volume
+        lines.append(f"audio_volume: {audio_volume.get_state()}")
+    except Exception as e:
+        lines.append(f"audio_volume ERROR: {e!r}")
 
     try:
         import amqueue
