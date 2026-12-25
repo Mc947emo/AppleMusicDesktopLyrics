@@ -5,6 +5,7 @@ import sys
 import time
 import shutil
 import tempfile
+import threading
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
@@ -256,9 +257,9 @@ import config as cfg
 import version as ver
 import amqueue as aq
 
-check("T1.1.13 版本号", ver.VERSION == "T1.1.13")
+check("R1.1.13 版本号", ver.VERSION == "R1.1.13")
 check("歌词库默认全部启用", list(cfg.DEFAULTS["lyrics_sources"]) == list(cfg.LYRIC_SOURCE_KEYS))
-check("歌词库设置默认值", cfg.DEFAULTS["auto_open_lyrics_page"] is True
+check("歌词库设置默认值", cfg.DEFAULTS["auto_open_lyrics_page"] is False
       and cfg.DEFAULTS["compare_lyric_sources"] is False)
 check("来源规范化顺序+去重", ly.normalize_sources(["qq", "apple", "qq", "bogus"]) == ("apple", "qq"))
 check("来源为空回退全部", ly.normalize_sources([]) == ly.SOURCE_KEYS)
@@ -328,7 +329,7 @@ try:
             ly._APPLE_PENDING[ly.cache_key(title, artist)] = [(0.0, {"duration_ms": 253000})]
             return None
         return {"source": "AMLL TTML", "kind": "word", "lines": _l1, "source_key": key}
-    def _fake_verify(title, artist, ref_lines):
+    def _fake_verify(title, artist, ref_lines, **kwargs):
         return {"source": "Apple Music 官方TTML", "kind": "word", "lines": _l1}
     ly._invoke_source = _fake_invoke
     ly._verify_pending_apple = _fake_verify
@@ -359,7 +360,14 @@ o = newov()
 o._title = "园游会"
 o._artist = "周杰伦 — 七里香"
 o._lyric_source = "AMLL TTML"
+o.settings["vertical"] = False
 check("歌名·歌手后显示来源", o._header_text() == "园游会 · 周杰伦 · 来源：AMLL TTML")
+o.settings["vertical"] = True
+check("竖排来源显示短标签", o._header_text() == "园游会 · 周杰伦 · 来源：AMLL")
+o._lyric_source = "Apple Music 官方TTML"
+check("竖排官方来源短标签", o._header_text() == "园游会 · 周杰伦 · 来源：官方")
+o.settings["vertical"] = False
+o._lyric_source = "AMLL TTML"
 o.settings["show_lyric_source"] = False
 check("关闭来源选项后不显示", o._header_text() == "园游会 · 周杰伦")
 o.settings["show_lyric_source"] = True
@@ -372,6 +380,82 @@ _svc = mn.LyricsService()
 _svc.set_options(["amll", "qq"], True)
 check("歌词服务保存来源与比对", _svc.get_options() == (["amll", "qq"], True))
 check("歌词服务签名", _svc.get_signature() == "amll,qq|compare")
+
+# ---- T1.1.13 DeepSeek 审查修复回归 ----
+# 1) 三方候选里混入长错版/时间轴异常：多数共识剔除离群长文，不被长文淘汰正确短版
+_long_wrong_lines = [mkline(i * 500, i * 500 + 450,
+                            "完全无关的另一首歌错误长文本内容%d" % i) for i in range(8)]
+_bad_timing_lines = [mkline(999000 + i * 500, 999500 + i * 500,
+                            "时间轴越界的超长错误内容%d" % i) for i in range(8)]
+_three = [
+    {"source": "A", "source_key": "apple", "kind": "word", "lines": _l1},
+    {"source": "B", "source_key": "amll", "kind": "word", "lines": _l2},
+    {"source": "W", "source_key": "lrclib", "kind": "line", "lines": _long_wrong_lines},
+    {"source": "T", "source_key": "qq", "kind": "word", "lines": _bad_timing_lines},
+]
+check("比对：离群长错版/时间轴异常不淘汰正确短版",
+      ly.pick_most_complete(_three, 6000)["source_key"] == "amll")
+# 2) 两个候选几乎无交集且长度悬殊：按来源可信度，不偏向长文
+_two_conflict = [
+    {"source": "B", "source_key": "amll", "kind": "word", "lines": _l1},
+    {"source": "W", "source_key": "lrclib", "kind": "line", "lines": _long_wrong_lines},
+]
+check("比对：两份冲突长错版不按长度胜出",
+      ly.pick_most_complete(_two_conflict, 6000)["source_key"] == "amll")
+
+# 3) 旧缓存参照校验失败时仍暂存官方候选，供仅官方借其它源复验
+_orig_scan_ttml = ly.amlyrics.scan_ttml
+_orig_pick_verified = ly._pick_verified_apple_candidate
+_orig_any_cache = ly._load_any_cache_lines
+_orig_tries = ly._APPLE_MEM_TIMEOUT_TRIES
+try:
+    ly._APPLE_PENDING.clear()
+    ly.amlyrics.scan_ttml = lambda: [{"duration_ms": 253000, "sha1": "fresh1", "raw": "<tt/>"}]
+    ly._load_any_cache_lines = lambda t, a: [{"t": 0, "e": 1000, "text": "旧缓存错版歌词"}]
+    ly._pick_verified_apple_candidate = lambda *a, **k: None
+    ly._APPLE_MEM_TIMEOUT_TRIES = 1
+    _pres = ly._search_apple_mem("园游会", "周杰伦", 253.0, "七里香",
+                                 should_continue=lambda: True)
+    _pkey = ly.cache_key("园游会", "周杰伦")
+    check("旧缓存校验失败仍暂存官方候选", _pres is None and bool(ly._APPLE_PENDING.get(_pkey)))
+finally:
+    ly.amlyrics.scan_ttml = _orig_scan_ttml
+    ly._pick_verified_apple_candidate = _orig_pick_verified
+    ly._load_any_cache_lines = _orig_any_cache
+    ly._APPLE_MEM_TIMEOUT_TRIES = _orig_tries
+    ly._APPLE_PENDING.clear()
+
+# 4) 比对超时快速返回；常驻工作线程必须是 daemon（不阻塞退出）
+_orig_safe = ly._invoke_source_safe
+_orig_timeout_s = ly._COMPARE_TIMEOUT_S
+try:
+    def _slow_safe(*a, **k):
+        time.sleep(0.8)
+        return None, True, None
+    ly._invoke_source_safe = _slow_safe
+    ly._COMPARE_TIMEOUT_S = 0.1
+    _t0 = time.monotonic()
+    _cr = ly._fetch_compare("歌", "歌手", 3.0, "", ("amll", "qq", "lrclib"),
+                            should_continue=lambda: True)
+    _elapsed = time.monotonic() - _t0
+    _workers = [t for t in threading.enumerate() if t.name.startswith("lyrics-src-")]
+    check("比对超时快速返回且工作线程为daemon",
+          _cr is None and _elapsed < 0.5 and len(_workers) >= 1
+          and all(t.daemon for t in _workers) and ly._COMPARE_POOL_SIZE <= 5)
+finally:
+    ly._invoke_source_safe = _orig_safe
+    ly._COMPARE_TIMEOUT_S = _orig_timeout_s
+
+# 5) 配置来源大小写/空白容错
+_old_sf2 = cfg.SETTINGS_FILE
+_tmpdir3 = tempfile.mkdtemp(prefix="aml_cfg2_")
+try:
+    cfg.SETTINGS_FILE = __import__("pathlib").Path(_tmpdir3) / "settings.json"
+    cfg.SETTINGS_FILE.write_text(_json.dumps({"lyrics_sources": [" APPLE ", "Qq"]}), "utf-8")
+    check("设置来源大小写/空白容错", cfg.load_settings()["lyrics_sources"] == ["apple", "qq"])
+finally:
+    cfg.SETTINGS_FILE = _old_sf2
+    shutil.rmtree(_tmpdir3, ignore_errors=True)
 
 bad = [n for n, ok in PASS if not ok]
 print("\n%d/%d passed" % (len(PASS) - len(bad), len(PASS)))

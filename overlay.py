@@ -1039,6 +1039,24 @@ class LyricsWindow(QWidget):
                     p.restore()
             p.restore()
 
+    def _source_display_label(self, source: str) -> str:
+        """来源展示名：横排显示完整名称，竖排歌名列空间窄，改用短标签。"""
+        source = str(source or "").strip()
+        if not source or not self.settings.get("vertical", False):
+            return source
+        low = source.lower()
+        if "apple music" in low or "官方" in source:
+            return "官方"
+        if "amll" in low:
+            return "AMLL"
+        if source.startswith("QQ音乐") or "qq" in low:
+            return "QQ"
+        if "lrclib" in low:
+            return "LRCLIB"
+        if "网易云" in source:
+            return "网易云"
+        return source
+
     def _header_text(self) -> str:
         """顶部常驻文字：歌名 · 歌手 · 来源：xxx（SMTC 的 artist 形如「周杰伦 — 专辑」，只取歌手部分）。"""
         title = (self._title or "").strip()
@@ -1049,7 +1067,7 @@ class LyricsWindow(QWidget):
             text = f"{title} · {artist}"
         else:
             text = title or artist
-        source = str(getattr(self, "_lyric_source", "") or "").strip()
+        source = self._source_display_label(getattr(self, "_lyric_source", ""))
         if (text and source
                 and bool(self.settings.get("show_lyric_source", True))):
             text = f"{text} · 来源：{source}"

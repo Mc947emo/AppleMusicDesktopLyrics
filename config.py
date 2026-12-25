@@ -38,9 +38,10 @@ DEFAULTS = {
     "cache_key_v2": False,
     # 歌词库设置（T1.1.13）：
     # - auto_open_lyrics_page：下一首预取后自动打开 Apple Music 歌词页，让官方 TTML 进内存
+    #   （真实 UIA 路径待实机验证，测试版默认关闭，可在「歌词库设置」手动开启）
     # - compare_lyric_sources：抓取多个已选歌词库并按完整度比较，选出最全的一份
     # - lyrics_sources：启用的歌词库 key（按 lyrics.SOURCE_KEYS 的固定优先级顺序）
-    "auto_open_lyrics_page": True,
+    "auto_open_lyrics_page": False,
     "compare_lyric_sources": False,
     "lyrics_sources": ["apple", "amll", "qq", "lrclib", "netease"],
     # 在顶部「歌名 · 歌手」后显示「来源：xxx」
@@ -74,9 +75,10 @@ def load_settings() -> dict:
         src = [src]
     if not isinstance(src, (list, tuple)):
         src = []
-    picked = [k for k in LYRIC_SOURCE_KEYS if k in {str(x) for x in src}]
+    wanted = {str(x).strip().lower() for x in src}
+    picked = [k for k in LYRIC_SOURCE_KEYS if k in wanted]
     s["lyrics_sources"] = picked or list(LYRIC_SOURCE_KEYS)
-    s["auto_open_lyrics_page"] = bool(s.get("auto_open_lyrics_page", True))
+    s["auto_open_lyrics_page"] = bool(s.get("auto_open_lyrics_page", False))
     s["compare_lyric_sources"] = bool(s.get("compare_lyric_sources", False))
     s["show_lyric_source"] = bool(s.get("show_lyric_source", True))
     return s

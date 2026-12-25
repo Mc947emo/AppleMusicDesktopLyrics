@@ -482,7 +482,7 @@ class Controller(QObject):
         for key, act in getattr(self, "act_src", {}).items():
             act.setChecked(key in selected)
         self.act_auto_open_lyrics.setChecked(
-            bool(self.settings.get("auto_open_lyrics_page", True)))
+            bool(self.settings.get("auto_open_lyrics_page", False)))
         self.act_auto_open_lyrics.setEnabled("apple" in selected)
         self.act_compare_sources.setChecked(
             bool(self.settings.get("compare_lyric_sources", False)))
@@ -603,7 +603,7 @@ class Controller(QObject):
             logging.info("下一首: %s - %s（%s ms）", title, artist, res.get("elapsed_ms", "?"))
             # T1.1.13：提前打开歌词页，下一首开始后页面自动切换并加载官方 TTML
             selected = set(lyrics.normalize_sources(self.settings.get("lyrics_sources")))
-            if (self.settings.get("auto_open_lyrics_page", True)
+            if (self.settings.get("auto_open_lyrics_page", False)
                     and "apple" in selected):
                 try:
                     self._lyrics_page_service.request()

@@ -238,20 +238,12 @@ def _read_next_song_once(uia_bundle=None):
         # 读取刚结束时的前台快照：兜底恢复只认「读取期间变成 Apple Music、且现在仍是那个窗口」，
         # 用户在读取结束后才切走的窗口不会被误抢（比单纯按 PID 判断更窄）
         fg_after = amwindow.get_foreground_window()
-        try:
-            if revealed:
-                amwindow.end_temp_reveal(revealed, hide=True)
-        finally:
-            amwindow.end_no_activate(hwnd, old_exstyle)
-            cur = amwindow.get_foreground_window()
-            if (prev_fg and cur != prev_fg and cur == fg_after
-                    and amwindow.get_window_pid(cur) == am_pid
-                    and amwindow.get_window_pid(prev_fg) != am_pid):
-                if amwindow.restore_foreground(prev_fg, only_if_pid=am_pid):
-                    logging.info("读取下一首后恢复原前台窗口 hwnd=%s", prev_fg)
+        _finish_no_activate(prev_fg, am_pid, hwnd, old_exstyle, revealed, fg_after,
+                            log_label="读取下一首后恢复原前台窗口")
 
 
-def _finish_no_activate(prev_fg, am_pid, hwnd, old_exstyle, revealed, fg_after):
+def _finish_no_activate(prev_fg, am_pid, hwnd, old_exstyle, revealed, fg_after,
+                        log_label="UIA 操作后恢复原前台窗口"):
     """恢复临时显示/扩展样式，并兜底把被 Apple Music 抢走的前台焦点还回去。"""
     try:
         if revealed:
@@ -263,7 +255,7 @@ def _finish_no_activate(prev_fg, am_pid, hwnd, old_exstyle, revealed, fg_after):
                 and amwindow.get_window_pid(cur) == am_pid
                 and amwindow.get_window_pid(prev_fg) != am_pid):
             if amwindow.restore_foreground(prev_fg, only_if_pid=am_pid):
-                logging.info("UIA 操作后恢复原前台窗口 hwnd=%s", prev_fg)
+                logging.info("%s hwnd=%s", log_label, prev_fg)
 
 
 def _toggle_lyrics_page(uia, UIA, hwnd):

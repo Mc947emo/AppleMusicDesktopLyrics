@@ -12,12 +12,13 @@
 """
 import base64
 import bisect
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 import hashlib
 import html
 import json
 import logging
 import os
+import queue
 import re
 import ssl
 import threading
@@ -646,11 +647,17 @@ def _pick_verified_apple_candidate(matches: list, rb: str, verbose: bool = True)
     return None
 
 
-def _verify_pending_apple(title: str, artist: str, ref_lines):
-    """后置校验：无本地参照时暂存的官方候选，等回退源歌词到手后再核对一次。"""
+def _verify_pending_apple(title: str, artist: str, ref_lines, consume: bool = True):
+    """后置校验：无本地参照时暂存的官方候选，等回退源歌词到手后再核对一次。
+
+    consume=False 时保留暂存候选，供仅官方模式依次尝试多个参照源。
+    """
     key = cache_key(title, artist)
     with _APPLE_MEM_LOCK:
-        matches = _APPLE_PENDING.pop(key, None) or []
+        if consume:
+            matches = _APPLE_PENDING.pop(key, None) or []
+        else:
+            matches = list(_APPLE_PENDING.get(key) or [])
     rb = _lines_text_blob(ref_lines)
     if not rb or not matches:
         return None
@@ -658,6 +665,24 @@ def _verify_pending_apple(title: str, artist: str, ref_lines):
     if res:
         logging.info("AppleMusic 官方 TTML 后置校验成功（以回退源歌词为参照）")
     return res
+
+
+def _verify_pending_apple_refs(title: str, artist: str, refs_lines: list):
+    """用多个参照依次校验暂存的官方候选，全部失败后丢弃暂存。"""
+    key = cache_key(title, artist)
+    with _APPLE_MEM_LOCK:
+        matches = _APPLE_PENDING.pop(key, None) or []
+    if not matches:
+        return None
+    for ref_lines in refs_lines:
+        rb = _lines_text_blob(ref_lines)
+        if not rb:
+            continue
+        res = _pick_verified_apple_candidate(matches, rb, verbose=True)
+        if res:
+            logging.info("AppleMusic 官方 TTML 后置校验成功（多参照尝试）")
+            return res
+    return None
 
 
 def _recover_apple_only(title: str, artist: str, artist_disp: str, duration_s,
@@ -668,7 +693,7 @@ def _recover_apple_only(title: str, artist: str, artist_disp: str, duration_s,
         has_pending = bool(_APPLE_PENDING.get(key))
     if not has_pending:
         return None
-    ref_lines = None
+    attempted = False
     for ref_key in ("amll", "qq", "lrclib", "netease"):
         if should_continue is not None and not should_continue():
             return None
@@ -679,14 +704,16 @@ def _recover_apple_only(title: str, artist: str, artist_disp: str, duration_s,
             logging.debug("官方歌词校验参照源 %s 失败: %r", ref_key, e)
             cand = None
         if cand and cand.get("lines"):
-            ref_lines = cand["lines"]
-            logging.info("仅官方歌词库：用 %s 文本作参照校验官方 TTML", SOURCE_LABELS.get(ref_key, ref_key))
-            break
-    if not ref_lines:
-        return None
-    official = _normalize_candidate(_verify_pending_apple(title, artist_disp, ref_lines), "apple")
-    if official:
-        return official
+            attempted = True
+            logging.info("仅官方歌词库：用 %s 文本作参照校验官方 TTML",
+                         SOURCE_LABELS.get(ref_key, ref_key))
+            official = _normalize_candidate(
+                _verify_pending_apple(title, artist_disp, cand["lines"], consume=False), "apple")
+            if official:
+                return official
+    if attempted:
+        with _APPLE_MEM_LOCK:
+            _APPLE_PENDING.pop(key, None)
     return None
 
 
@@ -760,6 +787,9 @@ def _search_apple_mem(title: str, artist: str, duration_s: float | None, album: 
                             if res:
                                 return res
                             # 新候选校验失败（可能是上一首残留/预加载的别首歌）→ 继续等下一轮
+                            # 但旧缓存参照本身可能错版/残缺：先暂存候选，供其它来源参照复验
+                            if pending is None:
+                                pending = matches
                         else:
                             pending = matches
                 elif attempt < tries - 1:
@@ -773,6 +803,12 @@ def _search_apple_mem(title: str, artist: str, duration_s: float | None, album: 
                     res = _pick_verified_apple_candidate(matches, rb, verbose=True)
                     if res:
                         return res
+                    # 旧缓存参照校验不通过时不能直接丢弃：暂存候选，让回退源/其它参照复验，
+                    # 否则仅选官方且旧缓存是错版时会永远拿不到 pending、无歌词可回退
+                    if pending is None:
+                        pending = matches
+                        logging.info("AppleMusic 内存 TTML 本地缓存参照校验未通过，暂存 %d 份候选待复验",
+                                     len(matches))
                 elif pending is None:
                     pending = matches
                     logging.info("AppleMusic 内存 TTML 有 %d 份时长接近但无本地参照，暂存待后置校验", len(matches))
@@ -1349,8 +1385,10 @@ def pick_most_complete(candidates: list, duration_ms=None):
 
     规则：
       1. 过滤时间轴异常候选（全部异常时退回不筛）
-      2. 以所有候选主歌词的 bigram 并集算覆盖率，淘汰明显错歌/残片
-      3. 主歌词覆盖率差 < 2% 视为同档；再比 bg 和声数 → 逐字覆盖率 →
+      2. 仅用合法候选的主歌词 bigram 并集算覆盖率，淘汰明显错歌/残片
+      3. 多候选时先按“多数共享文本”剔除与大家几乎无关的离群长文；
+         仅剩两份且文本几乎无交集、长度悬殊时不按并集覆盖率选长文
+      4. 主歌词覆盖率差 < 2% 视为同档；再比 bg 和声数 → 逐字覆盖率 →
          演唱人数 → 翻译数 → 固定来源优先级
     返回值是候选 dict（含 source/lines/source_key）。
     """
@@ -1360,26 +1398,56 @@ def pick_most_complete(candidates: list, duration_ms=None):
     if len(cands) == 1:
         return cands[0]
 
+    base = [(c, _candidate_metrics(c, duration_ms)) for c in cands]
+    timing_valid = [(c, m) for c, m in base if m["timing_ok"]]
+    valid = timing_valid or base
+
+    # 多候选：先找至少被 2 个候选共享的“共识 bigram”，剔除几乎不沾共识的离群长文，
+    # 避免一个无关长版本抬高并集分母、把正确短版当残片淘汰。
+    if timing_valid and len(valid) >= 3:
+        counts = {}
+        for _, m in valid:
+            for bg in m["bigrams"]:
+                counts[bg] = counts.get(bg, 0) + 1
+        core = {bg for bg, n in counts.items() if n >= 2}
+        if core:
+            keep = [(c, m) for c, m in valid
+                    if len(m["bigrams"] & core) / float(len(core)) >= 0.5]
+            if len(keep) >= 2:
+                valid = keep
+
+    # 只剩两个候选且几乎无共享文本、长度差 ≥2 倍：并集覆盖率必然偏向长文，
+    # 改按固定来源可信度选择，避免“长的错版”直接胜出。
+    disagree = False
+    if len(valid) == 2:
+        b1, b2 = valid[0][1]["bigrams"], valid[1][1]["bigrams"]
+        short = min(len(b1), len(b2))
+        if short:
+            overlap = len(b1 & b2) / float(short)
+            bg_ratio = max(len(b1), len(b2)) / float(short)
+            c1, c2 = valid[0][1]["main_chars"], valid[1][1]["main_chars"]
+            char_ratio = max(c1, c2) / float(max(1, min(c1, c2)))
+            disagree = overlap < 0.25 and (bg_ratio >= 2.0 or char_ratio >= 2.0)
+
+    # 并集只统计通过时间轴过滤（及共识过滤）后的候选
     all_bg = set()
-    for c in cands:
-        m = _candidate_metrics(c, duration_ms)
+    for _, m in valid:
         all_bg |= m["bigrams"]
-    scored = []
-    for c in cands:
-        m = _candidate_metrics(c, duration_ms, all_bg)
-        scored.append((c, m))
+    valid_ids = {id(c) for c, _ in valid}
+    scored = [(c, _candidate_metrics(c, duration_ms, all_bg)) for c, _ in base]
+    valid_scored = [(c, m) for c, m in scored if id(c) in valid_ids]
 
-    valid = [(c, m) for c, m in scored if m["timing_ok"]]
-    if not valid:
-        valid = scored
-
-    max_cov = max(m["main_cov"] for _, m in valid)
-    pool = [(c, m) for c, m in valid
-            if m["main_cov"] >= max_cov - _COMPARE_DROP_GAP]
-    if len(pool) > 1:
-        filtered = [(c, m) for c, m in pool if m["main_cov"] >= _COMPARE_MIN_COVERAGE]
-        if filtered:
-            pool = filtered
+    if disagree:
+        valid_scored.sort(key=lambda cm: _SOURCE_PRIORITY.get(cm[1]["source_key"], 99))
+        pool = [valid_scored[0]]
+    else:
+        max_cov = max(m["main_cov"] for _, m in valid_scored)
+        pool = [(c, m) for c, m in valid_scored
+                if m["main_cov"] >= max_cov - _COMPARE_DROP_GAP]
+        if len(pool) > 1:
+            filtered = [(c, m) for c, m in pool if m["main_cov"] >= _COMPARE_MIN_COVERAGE]
+            if filtered:
+                pool = filtered
 
     best_c, best_m = pool[0]
     for c, m in pool[1:]:
@@ -1408,33 +1476,106 @@ def _invoke_source_safe(key, title, artist, artist_disp, duration_s, album, shou
         return None, False, e
 
 
+# 常驻有界 daemon 线程池：超时/取消后阻塞在 urllib 的线程不会阻塞 Python 退出，
+# 快速切歌也不会每次新建一批线程（最多 5 个 worker，排队中的过期任务可取消）。
+_COMPARE_JOB_QUEUE = queue.Queue()
+_COMPARE_POOL_LOCK = threading.Lock()
+_COMPARE_POOL_SIZE = 0
+_COMPARE_POOL_MAX = 5
+
+
+def _compare_worker():
+    while True:
+        item = _COMPARE_JOB_QUEUE.get()
+        if item is None:
+            return
+        fut, fn = item
+        if not fut.set_running_or_notify_cancel():
+            continue
+        try:
+            fut.set_result(fn())
+        except BaseException as e:
+            fut.set_exception(e)
+
+
+def _compare_submit(fn, need_workers: int = 5):
+    """提交比对任务到常驻 daemon 池；返回可取消的 Future。"""
+    global _COMPARE_POOL_SIZE
+    target = min(_COMPARE_POOL_MAX, max(1, int(need_workers)))
+    with _COMPARE_POOL_LOCK:
+        while _COMPARE_POOL_SIZE < target:
+            _COMPARE_POOL_SIZE += 1
+            threading.Thread(
+                target=_compare_worker,
+                name=f"lyrics-src-{_COMPARE_POOL_SIZE}",
+                daemon=True,
+            ).start()
+    fut = Future()
+    _COMPARE_JOB_QUEUE.put((fut, fn))
+    return fut
+
+
+def _pick_compare_refs(candidates: list, duration_ms, limit: int = 3):
+    """给待校验的官方 TTML 挑参照文本：优先与其他候选共识高、来源可信的，最多 limit 份。"""
+    cands = [c for c in (candidates or []) if isinstance(c, dict) and c.get("lines")]
+    if not cands:
+        return []
+    scored = [(c, _candidate_metrics(c, duration_ms)) for c in cands]
+    valid = [(c, m) for c, m in scored if m["timing_ok"]] or scored
+
+    def _support(idx):
+        bi = valid[idx][1]["bigrams"]
+        if not bi:
+            return 0.0
+        vals = [len(bi & valid[j][1]["bigrams"]) / float(len(bi))
+                for j in range(len(valid)) if j != idx and valid[j][1]["bigrams"]]
+        return max(vals) if vals else 0.0
+
+    order = sorted(
+        range(len(valid)),
+        key=lambda i: (-round(_support(i), 2),
+                       _SOURCE_PRIORITY.get(valid[i][1]["source_key"], 99)),
+    )
+    refs = []
+    for i in order[:max(1, int(limit))]:
+        lines = valid[i][0].get("lines")
+        if lines:
+            refs.append(lines)
+    return refs
+
+
 def _fetch_compare(title, artist_disp, dur_s, album, keys, should_continue=None):
     """并行抓取全部已选歌词库，并用 pick_most_complete 选最全的一份。"""
     keys = tuple(keys)
     if not keys:
         return None
-    ex = ThreadPoolExecutor(max_workers=min(5, len(keys)), thread_name_prefix="lyrics-src")
     futs = {}
+    for k in keys:
+        fn = (lambda key=k: _invoke_source_safe(
+            key, title, artist_disp, artist_disp, dur_s, album, should_continue))
+        futs[_compare_submit(fn, len(keys))] = k
+    done = set()
+    cancelled = False
+    deadline = time.monotonic() + _COMPARE_TIMEOUT_S
     try:
-        for k in keys:
-            futs[ex.submit(_invoke_source_safe, k, title, artist_disp, artist_disp,
-                           dur_s, album, should_continue)] = k
-        done = set()
-        deadline = time.monotonic() + _COMPARE_TIMEOUT_S
         while len(done) < len(futs):
             if should_continue is not None and not should_continue():
-                return None
+                cancelled = True
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            d, _ = wait(set(futs) - done, timeout=remaining, return_when=FIRST_COMPLETED)
-            if not d:
-                break
-            done.update(d)
+            # 分片等待，代际取消时最多 0.2s 就能退出，不用等满 5 秒
+            d, _ = wait(set(futs) - done, timeout=min(remaining, 0.2),
+                        return_when=FIRST_COMPLETED)
+            if d:
+                done.update(d)
     finally:
-        ex.shutdown(wait=False, cancel_futures=True)
+        for fut in futs:
+            if not fut.done():
+                fut.cancel()
 
-    if should_continue is not None and not should_continue():
+    if cancelled or (should_continue is not None and not should_continue()):
         return None
 
     candidates = []
@@ -1455,11 +1596,11 @@ def _fetch_compare(title, artist_disp, dur_s, album, keys, should_continue=None)
 
     # 官方 TTML 无本地参照时会暂存候选：拿到其他来源歌词后做后置文本校验
     if "apple" in keys and not any(c.get("source_key") == "apple" for c in candidates):
-        ref = max(candidates, key=lambda c: _candidate_metrics(c, 0).get("main_chars", 0),
-                  default=None)
-        if ref:
-            oc = _normalize_candidate(_verify_pending_apple(title, artist_disp, ref["lines"]),
-                                      "apple")
+        refs = _pick_compare_refs(
+            candidates, (float(dur_s) * 1000.0) if dur_s else 0)
+        if refs:
+            oc = _normalize_candidate(
+                _verify_pending_apple_refs(title, artist_disp, refs), "apple")
             if oc:
                 candidates.append(oc)
 
