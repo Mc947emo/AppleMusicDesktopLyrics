@@ -21,6 +21,7 @@ LOG_FILE = DATA_DIR / "app.log"
 DEFAULTS = {
     "x": None,
     "y": None,
+    "anchor_x": None,          # 竖排重定框时保持不动的锚定边（ltr=右边，rtl=左边）
     "font_size": 36,
     "show_translation": True,
     "show_header": True,       # 歌词上方常驻显示「歌名 · 歌手」

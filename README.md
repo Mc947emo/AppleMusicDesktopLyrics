@@ -6,7 +6,13 @@
 
 **演示视频**：[B站 · AppleMusic桌面歌词](https://www.bilibili.com/video/BV1AkUUzUEQY/)
 
-当前版本：**R1.1.13（正式版）**
+当前版本：**R1.2.0（正式版）**
+
+> R1.2.0：
+> - 新增网易云音乐逐字歌词支持（逐字跳动、逐字高亮与翻译同步）
+> - 修复竖排歌词英文宽歌切回中文窄歌时窗口位置大幅偏移的问题
+> - 修复竖排宽歌靠近屏幕边缘被推偏后切回窄歌无法回原位的问题
+> - 优化网易云附加歌词请求超时，降低慢网下后台请求占用
 
 > R1.1.13：
 > - 新增「歌词库设置」：自动打开歌词页获取官方歌词（默认关闭，可在设置中手动开启）、比对并选用最全歌词、选择歌词库（官方 / AMLL / QQ / LRCLIB / 网易云）
@@ -59,7 +65,7 @@
   - 挂接失败（Apple Music 未运行、版本无法安全处理、权限不足等）自动退回 SMTC 整秒位置 + 单调钟估算的「兼容模式」，不崩溃不影响播放
   - 托盘菜单显示当前模式：`时钟模式：内部时钟（逐字高精度）` / `时钟模式：兼容模式（SMTC 估算）`
 - **顶部常驻歌名 · 歌手**：歌词上方一行小字（如「手写的从前 · 周杰伦」），可同时在后面显示当前歌词来源（如「来源：AMLL TTML」，可在「歌词库设置」关闭）
-- **多源歌词**：Apple Music 官方 TTML（只读提取 `AppleMusic.exe` 内存里当前加载的歌词，按歌名/时长/歌词文本核对）→ AMLL TTML 词库（第三方镜像，经 iTunes 搜索反查曲目 ID）→ QQ 音乐 QRC（程序内纯 Python 解密，无需额外依赖）→ QQ 普通 LRC → LRCLIB → 网易云音乐 逐级回退；自动清洗 `(feat. xxx)` 等括号标题再搜索；自动繁转简与异体字归一；按歌名/歌手/专辑/时长匹配版本；缓存到 `data/lyrics/`（不再缓存「暂无歌词」失败结果）
+- **多源歌词**：Apple Music 官方 TTML（只读提取 `AppleMusic.exe` 内存里当前加载的歌词，按歌名/时长/歌词文本核对）→ AMLL TTML 词库（第三方镜像，经 iTunes 搜索反查曲目 ID）→ QQ 音乐 QRC（程序内纯 Python 解密，无需额外依赖）→ QQ 普通 LRC → LRCLIB → 网易云音乐（支持 YRC 逐字歌词）逐级回退；自动清洗 `(feat. xxx)` 等括号标题再搜索；自动繁转简与异体字归一；按歌名/歌手/专辑/时长匹配版本；缓存到 `data/lyrics/`（不再缓存「暂无歌词」失败结果）
 - **分辨率 / 缩放变化自恢复**：监听屏幕几何与 DPI 变化，自动重排、校正位置并重建分层窗口表面；另有绘制看门狗，改分辨率/缩放导致停止重绘时自动恢复
 - **歌词悬浮窗交互**：
   - 左键拖动移动（位置记忆）；双击锁定/解锁（锁定后鼠标穿透）；Ctrl + 滚轮调字号
@@ -73,7 +79,7 @@
 
 ## 下载与使用
 
-1. 到本仓库 **Releases** 页面下载 `AppleMusicDesktopLyrics-R1.1.11.exe`（单文件，约 60 MB，免安装，不需要 Python；与本地构建的 `dist\AppleMusic桌面歌词R1.1.11.exe` 完全相同）
+1. 到本仓库 **Releases** 页面下载 `AppleMusicDesktopLyrics-R1.2.0.exe`（单文件，约 60 MB，免安装，不需要 Python；与本地构建的 `dist\AppleMusic桌面歌词R1.2.0.exe` 完全相同）
 2. 把 exe 放到**可写目录**（桌面、D 盘任意文件夹等；不要放 `Program Files`，否则设置和歌词缓存无法保存）
 3. 打开**微软商店版 Apple Music** 并登录，播放歌曲
 4. 双击 exe，托盘出现红色「词」图标，歌词窗出现在屏幕下方居中
@@ -138,13 +144,13 @@ python main.py
 build.bat
 ```
 
-关键参数：`--collect-all winrt --collect-all zhconv --collect-all capstone --collect-all comtypes`（PyWinRT 投影表、zhconv 词典、capstone 本地库、comtypes 的 UIAutomation 包装模块都是数据/二进制文件，漏了打包版会缺功能）；输出 `dist\AppleMusic桌面歌词R1.1.11.exe`。
+关键参数：`--collect-all winrt --collect-all zhconv --collect-all capstone --collect-all comtypes`（PyWinRT 投影表、zhconv 词典、capstone 本地库、comtypes 的 UIAutomation 包装模块都是数据/二进制文件，漏了打包版会缺功能）；输出 `dist\AppleMusic桌面歌词R1.2.0.exe`。
 
 ### 自测
 
 ```bat
-AppleMusic桌面歌词R1.1.11.exe --diag diag.txt        :: 自检 SMTC / zhconv / qrc_codec / capstone / 内部时钟 / 窗口控制 / UIAutomation / 开机自启
-AppleMusic桌面歌词R1.1.11.exe --snapshot out.png --delay 8   :: 运行 8 秒后把歌词窗渲染成 PNG 再退出
+AppleMusic桌面歌词R1.2.0.exe --diag diag.txt        :: 自检 SMTC / zhconv / qrc_codec / capstone / 内部时钟 / 窗口控制 / UIAutomation / 开机自启
+AppleMusic桌面歌词R1.2.0.exe --snapshot out.png --delay 8   :: 运行 8 秒后把歌词窗渲染成 PNG 再退出
 ```
 
 ---

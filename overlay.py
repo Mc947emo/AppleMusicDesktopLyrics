@@ -255,6 +255,10 @@ class LyricsWindow(QWidget):
         self._hook_display_signals()
         self._relayout()
         self._clamp_to_screen()
+        if bool(self.settings.get("vertical", False)):
+            ax = self.settings.get("anchor_x")
+            if ax is None or not self._anchor_on_some_screen(ax):
+                self._remember_pos()
         self._force_surface_rebuild()
 
     def showEvent(self, e):
@@ -397,11 +401,68 @@ class LyricsWindow(QWidget):
         h = 26 + header_block + 2 * (cur_h + gap1 + trans_h) + mid_gap + 26
         return w, h
 
+    def _anchor_pos(self, g=None):
+        """当前歌词窗锚定边的屏幕 x：竖排 ltr 时歌名列在右=锚右边，否则锚左边。"""
+        g = g or self.frameGeometry()
+        if bool(self.settings.get("vertical_ltr", False)):
+            return g.x() + g.width()
+        return g.x()
+
+    def _remember_pos(self, g=None, remember_anchor: bool = True):
+        g = g or self.frameGeometry()
+        self.settings["x"] = int(g.x())
+        self.settings["y"] = int(g.y())
+        if remember_anchor:
+            self.settings["anchor_x"] = int(self._anchor_pos(g))
+
+    def sync_anchor(self):
+        """方向/位置改变后把当前锚定边同步进设置（供主窗口持久化）。"""
+        self._remember_pos()
+
+    def _anchor_on_some_screen(self, ax) -> bool:
+        try:
+            ax = int(ax)
+            for scr in QApplication.screens():
+                g = scr.availableGeometry()
+                if g.left() <= ax <= g.right() + 1:
+                    return True
+        except Exception:
+            pass
+        return False
+
     def _relayout(self):
         w, h = self._calc_size()
-        if self.width() != w or self.height() != h:
-            self.setFixedSize(w, h)
-            self._clamp_to_screen()
+        if self.width() == w and self.height() == h:
+            return
+        vertical = bool(self.settings.get("vertical", False))
+        was_visible = self.isVisible()
+        old_g = self.frameGeometry() if (was_visible and vertical) else None
+        self.setFixedSize(w, h)
+        keep_anchor = False
+        if old_g is not None:
+            # 竖排窗宽随整首歌最大列需求变化：保持歌名列所在的一侧边不动，
+            # 宽歌向左/右外扩，切回窄歌时歌词与歌名列回到原位。
+            # 期望锚点独立保存：临时 clamp 只改变本次实际位置，不能改写锚点。
+            actual_w = self.width()   # setFixedSize 可能把浮点窗宽取整，锚定要用实际窗宽
+            ax = self.settings.get("anchor_x")
+            try:
+                ax = int(ax) if ax is not None else None
+            except Exception:
+                ax = None
+            if ax is None or not self._anchor_on_some_screen(ax):
+                ax = int(self._anchor_pos(old_g))
+            else:
+                keep_anchor = True
+            if bool(self.settings.get("vertical_ltr", False)):
+                nx = ax - actual_w
+            else:
+                nx = ax
+            if nx != self.x():
+                self.move(nx, old_g.y())
+        self._clamp_to_screen()
+        if was_visible:
+            # 竖排且沿用有效锚点时只记实际 x/y；无有效锚点或横排才重记锚点
+            self._remember_pos(remember_anchor=not keep_anchor)
 
     def _clamp_to_screen(self):
         """窗口变高（加歌名行/调字号）后别把底部顶出屏幕。"""
@@ -422,8 +483,9 @@ class LyricsWindow(QWidget):
                 nx = a.left()
             if (nx, ny) != (g.x(), g.y()):
                 self.move(nx, ny)
-                self.settings["x"] = nx
-                self.settings["y"] = ny
+                g = self.frameGeometry()
+                # 只更新实际 x/y；期望锚点保持不变，宽歌退出后窄歌才能回原位
+                self._remember_pos(g, remember_anchor=False)
         except Exception:
             pass
 
@@ -440,13 +502,28 @@ class LyricsWindow(QWidget):
 
     def place_initial(self, force_default: bool = False):
         w, h = self._calc_size()
+        # 先落定真实窗尺寸，再用 Qt 实际取整后的宽/高反推锚点，避免跨重启 1px 漂移
+        self.setFixedSize(w, h)
+        actual_w, actual_h = self.width(), self.height()
         ag = QApplication.primaryScreen().availableGeometry()
         x = self.settings.get("x")
         y = self.settings.get("y")
+        anchor_x = self.settings.get("anchor_x")
+        used_anchor = False
+        if (not force_default and bool(self.settings.get("vertical", False))
+                and anchor_x is not None):
+            try:
+                ax = int(anchor_x)
+                if self._anchor_on_some_screen(ax):
+                    x = ax - actual_w if bool(self.settings.get("vertical_ltr", False)) else ax
+                    used_anchor = True
+            except Exception:
+                pass
         if (force_default or x is None or y is None
-                or not self._pos_on_some_screen(int(x), int(y), w, h)):
-            x = ag.x() + (ag.width() - w) // 2
-            y = ag.bottom() - h - 36
+                or not self._pos_on_some_screen(int(x), int(y), actual_w, actual_h)):
+            x = ag.x() + (ag.width() - actual_w) // 2
+            y = ag.bottom() - actual_h - 36
+            used_anchor = False
         self.move(int(x), int(y))
         # 新版本界面变高后，别让窗口底部落到屏幕外
         g = self.frameGeometry()
@@ -464,8 +541,8 @@ class LyricsWindow(QWidget):
         if (nx, ny) != (g.x(), g.y()):
             self.move(nx, ny)
         g = self.frameGeometry()
-        self.settings["x"] = g.x()
-        self.settings["y"] = g.y()
+        # 沿用有效期望锚点时只记实际 x/y；首次/重置/无有效锚点才重记锚点
+        self._remember_pos(g, remember_anchor=not used_anchor)
 
     def reset_position(self):
         self.place_initial(force_default=True)
@@ -1959,8 +2036,7 @@ class LyricsWindow(QWidget):
             self._drag_offset = None
             if self._moved:
                 g = self.frameGeometry()
-                self.settings["x"] = g.x()
-                self.settings["y"] = g.y()
+                self._remember_pos(g)
                 self.settings_dirty.emit()
             e.accept()
 

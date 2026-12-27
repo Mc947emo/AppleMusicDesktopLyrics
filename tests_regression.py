@@ -257,7 +257,7 @@ import config as cfg
 import version as ver
 import amqueue as aq
 
-check("R1.1.13 版本号", ver.VERSION == "R1.1.13")
+check("R1.2.0 版本号", ver.VERSION == "R1.2.0")
 check("歌词库默认全部启用", list(cfg.DEFAULTS["lyrics_sources"]) == list(cfg.LYRIC_SOURCE_KEYS))
 check("歌词库设置默认值", cfg.DEFAULTS["auto_open_lyrics_page"] is False
       and cfg.DEFAULTS["compare_lyric_sources"] is False)
@@ -456,6 +456,186 @@ try:
 finally:
     cfg.SETTINGS_FILE = _old_sf2
     shutil.rmtree(_tmpdir3, ignore_errors=True)
+
+# ---- 网易云 YRC 逐字歌词解析（无缘同款格式样本，不发网络请求）
+_yrc_sample = "\n".join([
+    '{"t":-1000,"c":[{"tx":"制作人: 陶喆"}]}',
+    "[0,2690](0,290,0)作(290,290,0)曲 (580,290,0): (870,290,0)陶(1160,290,0)喆",
+    "[55230,4510](55230,160,0)我(55390,420,0)说(55810,150,0)了",
+    "[59740,4530](59740,230,0)还(59970,390,0)是",
+])
+_yrc = ly._netease_yrc_lines(_yrc_sample, "")
+check("网易云YRC解析为逐字源", bool(_yrc) and len(_yrc) == 2
+      and all(ln.get("w") and len(ln["w"]) >= 2 for ln in _yrc))
+check("网易云YRC过滤制作信息行", all("作曲" not in ln["text"] for ln in (_yrc or [])))
+check("网易云YRC逐字起止与行尾", bool(_yrc) and _yrc[0]["t"] == 55230
+      and _yrc[0]["w"][0][0] == 55230 and _yrc[0]["w"][-1][1] == 55960
+      and _yrc[0]["e"] == 55960 and _yrc[1]["t"] == 59740)
+check("网易云YRC空文本安全回退", ly._netease_yrc_lines("") is None)
+# 《无缘》首句 YRC 起点 11.52s 明显早于普通 LRC 18.88s（Apple/QQ 均在 19s 左右）：该行退回行级
+_yrc_off = "\n".join([
+    "[11520,12180](11520,500,0)我(12830,120,0)承(12950,2410,0)认(19120,1220,0)我(20340,270,0)也(20610,300,0)有(20910,270,0)点(21180,220,0)情(21400,1100,0)绪",
+    "[23700,4570](23700,360,0)该(24060,170,0)好(24240,340,0)好(24590,240,0)谈(24880,360,0)却(25120,360,0)让(25480,190,0)你(25670,270,0)离(25940,1670,0)去",
+])
+_lrc_off = "[00:18.880]我承认我也有点情绪\n[00:23.780]该好好谈却让你离去"
+_yrc_fix = ly._netease_yrc_lines(_yrc_off, "", _lrc_off)
+check("网易云YRC错位行退回LRC起点", bool(_yrc_fix) and _yrc_fix[0]["t"] == 18880
+      and _yrc_fix[0]["w"] is None and bool(_yrc_fix[1]["w"]))
+
+# ---- 竖排窗口跨歌重定框：以歌名列一侧为锚，宽歌外扩后切回窄歌位置复原
+def _anchor_case(ltr):
+    _s = {"font_size": 46, "show_translation": False, "line_bounce": True,
+          "vertical": True, "vertical_ltr": ltr, "show_header": True,
+          "show_lyric_source": True, "x": 0, "y": 100, "anchor_x": None}
+    _w = LyricsWindow(_s)
+    try:
+        _ag = QApplication.primaryScreen().availableGeometry()
+        _s["anchor_x"] = (_ag.right() + 1) if ltr else _ag.left()
+        _w.place_initial()
+        _w.show()
+        app.processEvents()
+        def _set(txt):
+            _w._title = "歌"; _w._artist = "歌手"; _w._lyric_source = ""; _w._mode = "ready"
+            _w._lines = [mkline(0, 3000, txt)]; _w._times = [0]
+            _w._v_fix_key = None
+            _w._relayout(); app.processEvents()
+            return _w.x() + _w.width() if ltr else _w.x()
+        e0 = _set("短")
+        _set("这是一句非常非常长的歌词用来撑宽窗框啊啊啊")
+        e2 = _set("短")
+        # 切方向后立即同步锚点，避免重启时把旧方向锚点当新方向坐标
+        _w.settings["vertical_ltr"] = not ltr
+        _w.sync_anchor()
+        flipped_expected = _w.x() if ltr else (_w.x() + _w.width())
+        return e0, e2, _w.settings.get("anchor_x") == flipped_expected
+    finally:
+        _w.close(); _w.deleteLater()
+_e_ltr = _anchor_case(True)
+_e_rtl = _anchor_case(False)
+check("竖排跨歌重定框锚定歌名侧位置(ltr)", _e_ltr[0] == _e_ltr[1])
+check("竖排跨歌重定框锚定歌名侧位置(rtl)", _e_rtl[0] == _e_rtl[1])
+check("切换竖排方向后锚点同步", _e_ltr[2] and _e_rtl[2])
+
+# ---- T1.1.14 DeepSeek P1/P2 审查修复回归 ----
+# P1：宽歌触发屏幕 clamp 时不能改写期望锚点；切回窄歌必须回到原位置
+def _clamp_anchor_case(ltr):
+    _s = {"font_size": 46, "show_translation": False, "line_bounce": True,
+          "vertical": True, "vertical_ltr": ltr, "show_header": True,
+          "show_lyric_source": True, "x": None, "y": 100, "anchor_x": None}
+    _w = LyricsWindow(_s)
+    try:
+        _w.place_initial(force_default=True)
+        _w.show(); app.processEvents()
+        def _set(txt):
+            _w._title = "歌"; _w._artist = "歌手"; _w._lyric_source = ""; _w._mode = "ready"
+            _w._lines = [mkline(0, 3000, txt)]; _w._times = [0]
+            _w._v_fix_key = None
+            _w._relayout(); app.processEvents()
+        _set("短")
+        _ag = QApplication.primaryScreen().availableGeometry()
+        if ltr:
+            _w.move(_ag.left(), 100)
+        else:
+            _w.move(_ag.right() + 1 - _w.width(), 100)
+        app.processEvents()
+        _w._remember_pos()
+        _a0 = _w.settings["anchor_x"]
+        _set("这是一句非常非常长的歌词用来撑宽窗框啊啊啊" * 2)
+        _wide_w, _wide_x = _w.width(), _w.x()
+        _desired_x = (_a0 - _wide_w) if ltr else _a0
+        _clamped = (_wide_x != _desired_x)
+        _set("短")
+        _a2 = _w.settings["anchor_x"]
+        _edge = (_w.x() + _w.width()) if ltr else _w.x()
+        return _a0, _a2, _edge, _clamped
+    finally:
+        _w.close(); _w.deleteLater()
+_c_ltr = _clamp_anchor_case(True)
+_c_rtl = _clamp_anchor_case(False)
+check("竖排宽歌clamp后锚点不被改写(ltr)", _c_ltr[3] and _c_ltr[0] == _c_ltr[1])
+check("竖排宽歌clamp后窄歌回原位(ltr)", _c_ltr[0] == _c_ltr[2])
+check("竖排宽歌clamp后锚点不被改写(rtl)", _c_rtl[3] and _c_rtl[0] == _c_rtl[1])
+check("竖排宽歌clamp后窄歌回原位(rtl)", _c_rtl[0] == _c_rtl[2])
+
+# P2-01：place_initial 用实际宽度反推、启动遇 clamp 不改期望锚点、重复重启不漂移
+def _initial_clamp_case(ltr):
+    _s = {"font_size": 46, "show_translation": False, "line_bounce": True,
+          "vertical": True, "vertical_ltr": ltr, "show_header": True,
+          "show_lyric_source": True, "x": 100, "y": 100,
+          "anchor_x": 200 if ltr else 600}
+    _w = LyricsWindow(_s)
+    try:
+        _w._mode = "ready"; _w._title = "歌"; _w._artist = "歌手"
+        _w._lines = [mkline(0, 3000, "这是一句非常非常长的歌词用来撑宽窗框啊啊啊" * 2)]
+        _w._times = [0]; _w._v_fix_key = None
+        _w.place_initial()
+        _a0 = _w.settings["anchor_x"]
+        _w._lines = [mkline(0, 3000, "短")]; _w._v_fix_key = None
+        _w.place_initial()
+        _a1 = _w.settings["anchor_x"]
+        _edge = (_w.x() + _w.width()) if ltr else _w.x()
+        return _a0, _a1, _edge
+    finally:
+        _w.close(); _w.deleteLater()
+_i_ltr = _initial_clamp_case(True)
+_i_rtl = _initial_clamp_case(False)
+check("place_initial遇clamp不改锚点并回原位(ltr)", _i_ltr[0] == _i_ltr[1] == _i_ltr[2])
+check("place_initial遇clamp不改锚点并回原位(rtl)", _i_rtl[0] == _i_rtl[1] == _i_rtl[2])
+
+def _restart_drift_case():
+    _s = {"font_size": 46, "show_translation": False, "line_bounce": True,
+          "vertical": True, "vertical_ltr": True, "show_header": True,
+          "show_lyric_source": True, "x": 100, "y": 100, "anchor_x": 700}
+    _w = LyricsWindow(_s)
+    try:
+        _w._mode = "ready"; _w._title = "歌"; _w._artist = "歌手"
+        _w._lines = [mkline(0, 3000, "这是一句非常非常长的歌词用来撑宽窗框啊啊啊")]
+        _w._times = [0]; _w._v_fix_key = None
+        _edges = []
+        for _ in range(5):
+            _w.place_initial()
+            _edges.append(_w.x() + _w.width())
+        return _edges, _w.settings.get("anchor_x")
+    finally:
+        _w.close(); _w.deleteLater()
+_dr = _restart_drift_case()
+check("place_initial重复重启锚点不漂移", all(e == 700 for e in _dr[0]) and _dr[1] == 700)
+
+# P2-02：YRC line_dur 小于末字结束时不截短行尾
+_yrc_short_dur = "[1000,100](1000,100,0)你(1100,800,0)好"
+_ys = ly._netease_yrc_lines(_yrc_short_dur, "")
+check("网易云YRC短line_dur不截末字", bool(_ys) and _ys[0]["e"] >= 1900)
+
+# P2-03：保留偏移 YRC 原时间轴时，翻译仍按 LRC 起点匹配
+_yrc_tr = "[245150,3500](245150,100,0)怪(245250,100,0)缘(245350,100,0)分"
+_lrc_tr = "[04:08.60]怪缘分"
+_tlrc_tr = "[04:08.60]Translation"
+_ytr = ly._netease_yrc_lines(_yrc_tr, _tlrc_tr, _lrc_tr)
+check("网易云YRC保留偏移时间轴仍配到翻译",
+      bool(_ytr) and _ytr[0]["t"] == 245150 and bool(_ytr[0]["w"])
+      and _ytr[0]["tr"] == "Translation")
+
+# P2-04：网易云 v1 请求短超时；超时/异常安全回退行级 LRC
+_orig_get_json = ly._get_json
+_v1_calls = []
+def _fake_netease_json(url, headers=None, timeout=8):
+    _v1_calls.append((url, timeout))
+    if "search/get" in url:
+        return {"result": {"songs": [{"id": 123, "name": "测试歌",
+                                      "artists": [{"name": "测试歌手"}],
+                                      "duration": 200000}]}}
+    if "lyric/v1" in url:
+        raise TimeoutError("v1 slow")
+    return {"lrc": {"lyric": "[00:01.00]测试歌词"}, "tlyric": {"lyric": ""}}
+try:
+    ly._get_json = _fake_netease_json
+    _nr = ly._search_netease("测试歌", "测试歌手", 200)
+    _v1 = [c for c in _v1_calls if "lyric/v1" in c[0]]
+    check("网易云v1超时回退行级LRC", bool(_nr) and _nr.get("kind") != "word"
+          and "测试歌词" in (_nr.get("lyric") or ""))
+    check("网易云v1使用更短超时", len(_v1) == 1 and _v1[0][1] <= 4.0)
+finally:
+    ly._get_json = _orig_get_json
 
 bad = [n for n, ok in PASS if not ok]
 print("\n%d/%d passed" % (len(PASS) - len(bad), len(PASS)))

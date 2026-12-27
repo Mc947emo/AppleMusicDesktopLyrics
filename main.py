@@ -741,6 +741,7 @@ class Controller(QObject):
 
     def set_vertical_dir(self, ltr: bool):
         self.settings["vertical_ltr"] = bool(ltr)
+        self.window.sync_anchor()
         self.persist()
         self.sync_menu()
         self.window.update()

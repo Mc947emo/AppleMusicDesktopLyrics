@@ -32,9 +32,9 @@ import config
 import qrc_codec
 import ttml_codec
 
-# 缓存结构版本：6 = 官方 TTML 必须文本校验 + cache_key 保留版本信息（Live/feat 不再撞 key）。
-# 升 6 让旧版可能错认的官方 TTML 缓存（v5）全部失效重抓。
-CACHE_VERSION = 6
+# 缓存结构版本：7 = 网易云 YRC 逐字歌词 + T1.1.14 交叉校验（旧 v6 行级网易云缓存全部失效重抓）；
+# 6 = 官方 TTML 必须文本校验 + cache_key 保留版本信息（Live/feat 不再撞 key）。
+CACHE_VERSION = 7
 
 # 歌词库 key 与展示名（固定优先级顺序：官方 > AMLL > QQ > LRCLIB > 网易云）
 SOURCE_KEYS = ("apple", "amll", "qq", "lrclib", "netease")
@@ -50,6 +50,7 @@ _COMPARE_TIMEOUT_S = 5.0
 _COMPARE_COVERAGE_TOL = 0.02   # 主歌词覆盖率差 < 2% 视为同档，再比和声/逐字
 _COMPARE_MIN_COVERAGE = 0.55   # 多候选时覆盖率低于此值视为错歌/残片
 _COMPARE_DROP_GAP = 0.25       # 比最高覆盖率低超过 25% 直接淘汰
+_NETEASE_YRC_TIMEOUT_S = 3.5   # v1 是附加请求，限时短一些，减轻慢网阻塞 compare worker 池
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -326,6 +327,93 @@ def _search_lrclib(title: str, artist: str, duration_s: float | None, album: str
     return _pick_lrclib(arr, title, artist, duration_s, require_artist=True)
 
 
+_YRC_LINE_RE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
+_YRC_WORD_TAG = re.compile(r"\((\d+),(\d+),(-?\d+)\)")
+
+
+def _netease_yrc_lines(yrc_text: str, trans_text: str = "", lrc_text: str = ""):
+    """解析网易云 YRC 逐字歌词：每行 `[起始ms,时长ms](字起ms,字时长ms,0)字...`。
+    用同一首歌的普通 LRC 行起点交叉校验（YRC 个别行会明显错位，如《无缘》首句），
+    偏差过大的行退回行级高亮；没有可用行时返回 None。"""
+    if not yrc_text:
+        return None
+    tr_map = {}
+    for t, s in parse_lrc(trans_text or ""):
+        tr_map[int(t)] = _to_simplified(s)
+    tr_keys = sorted(tr_map)
+    lrc_pairs = parse_lrc(lrc_text or "")
+    lrc_idx = 0
+
+    def near_trans(t):
+        if not tr_keys:
+            return ""
+        i = bisect.bisect_left(tr_keys, t)
+        best = None
+        for j in (i - 1, i):
+            if 0 <= j < len(tr_keys):
+                d = abs(tr_keys[j] - t)
+                if d <= 350 and (best is None or d < best[0]):
+                    best = (d, tr_keys[j])
+        return tr_map[best[1]] if best is not None else ""
+
+    out = []
+    for raw in yrc_text.splitlines():
+        line = raw.strip().lstrip("\ufeff")
+        if not line.startswith("["):
+            continue
+        m = _YRC_LINE_RE.match(line)
+        if not m:
+            continue
+        line_start, line_dur, body = int(m.group(1)), int(m.group(2)), m.group(3)
+        tags = list(_YRC_WORD_TAG.finditer(body))
+        if not tags:
+            continue
+        words = []
+        for k, tag in enumerate(tags):
+            end = tags[k + 1].start() if k + 1 < len(tags) else len(body)
+            wt = body[tag.end():end]
+            if not wt:
+                continue
+            ws = max(0, int(tag.group(1)))
+            wd = max(0, int(tag.group(2)))
+            words.append([ws, ws + wd, _to_simplified(wt)])
+        while words and not words[0][2].strip():
+            words.pop(0)
+        while words and not words[-1][2].strip():
+            words.pop()
+        if not words:
+            continue
+        text = "".join(w[2] for w in words)
+        stripped = text.strip()
+        if not stripped or _CREDIT_RE.match(stripped):
+            continue
+        t = int(max(0, int(words[0][0]) if words[0][0] else line_start))
+        last_end = max(int(w[1]) for w in words)
+        # 行尾至少覆盖最后一个字的结束；line_dur 偏短时不能把末字提前切掉
+        end_eff = max(last_end, t)
+        # 与普通 LRC 对齐：起点差 >5s 视为 YRC 明显异常（如《无缘》首句差 7.36s），退回行级；
+        # 1~3s 的差异常见于 LRC 本身补了静音留白，此时 YRC 反而更贴近 Apple/QQ。
+        norm_line = _norm_s(stripped)
+        lrc_hit = None
+        for k in range(lrc_idx, min(len(lrc_pairs), lrc_idx + 6)):
+            if _norm_s(lrc_pairs[k][1]) == norm_line:
+                lrc_hit = k
+                break
+        lrc_t = None
+        if lrc_hit is not None:
+            lrc_t = int(lrc_pairs[lrc_hit][0])
+            lrc_idx = lrc_hit + 1
+            if abs(t - lrc_t) > 5000:
+                out.append({"t": max(0, lrc_t), "e": int(max(end_eff, lrc_t + 1)),
+                            "text": stripped, "tr": near_trans(lrc_t), "w": None, "bg": False})
+                continue
+        # 翻译 tlyric 跟随普通 LRC 时间轴；保留 YRC 原时间轴时仍按匹配到的 LRC 起点查翻译
+        tr = near_trans(lrc_t) if lrc_t is not None else near_trans(t)
+        out.append({"t": t, "e": int(end_eff), "text": stripped,
+                    "tr": tr, "w": words, "bg": False})
+    return out or None
+
+
 def _search_netease(title: str, artist: str, duration_s: float | None, album: str = ""):
     q = f"{_search_title(title)} {_primary_artist(artist)}".strip()
     url = "https://music.163.com/api/search/get/web?" + urllib.parse.urlencode(
@@ -355,6 +443,22 @@ def _search_netease(title: str, artist: str, duration_s: float | None, album: st
     lj = _get_json(lu, {"Referer": "https://music.163.com/"}, timeout=8)
     lrc = ((lj.get("lrc") or {}).get("lyric") or "")
     tlrc = ((lj.get("tlyric") or {}).get("lyric") or "")
+    # 旧接口只给行级 LRC；逐字 YRC 要从 v1 接口取，取到就优先用逐字轴（否则退回行级 LRC）
+    yrc_lines = None
+    try:
+        yu = (f"https://music.163.com/api/song/lyric/v1?id={lid}"
+              "&cp=false&lv=0&kv=0&tv=0&rv=0&yv=0&ytv=0&yrv=0&v=1")
+        yj = _get_json(yu, {"Referer": "https://music.163.com/"},
+                       timeout=_NETEASE_YRC_TIMEOUT_S)
+        yrc_lines = _netease_yrc_lines(((yj.get("yrc") or {}).get("lyric") or ""),
+                                       tlrc if tlrc.strip() else "", lrc)
+        logging.debug("网易云 YRC v1: id=%s lines=%d word_lines=%d", lid,
+                      len(yrc_lines or []), sum(1 for x in (yrc_lines or []) if x.get("w")))
+    except Exception as e:
+        logging.debug("网易云 YRC v1 获取失败，回退 LRC: id=%s err=%r", lid, e)
+        yrc_lines = None
+    if yrc_lines and any(ln.get("w") for ln in yrc_lines):
+        return {"source": "网易云音乐", "kind": "word", "lines": yrc_lines}
     if not _TIME_TAG.search(lrc):
         return None
     return {"source": "网易云音乐", "lyric": lrc, "trans": tlrc if tlrc.strip() else ""}
