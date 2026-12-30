@@ -315,6 +315,12 @@ class Controller(QObject):
         self._next_request_key = None
         self._next_attempts = 0
         self._next_retry_at = 0.0
+        self._play_status = ""
+        self._clock_fallback = False
+        self._last_clock_open_req = 0.0
+        self._clock_track_key = None
+        self._clock_last_pos_ms = None
+        self._clock_reset_grace_until = 0.0
         self._am_hidden = False
         self._am_hidden_pids: set[int] = set()
         self.window.control_clicked.connect(self.on_control_clicked)
@@ -359,19 +365,102 @@ class Controller(QObject):
         self._next_prefetch_timer.timeout.connect(self.poll_next_song_prefetch)
         self._next_prefetch_timer.start()
 
+        # 内部时钟看门狗：播放中超过 2 秒没有新样本时提示回退 SMTC，并尝试重新打开歌词页恢复时钟
+        self._clock_watchdog_timer = QTimer(self)
+        self._clock_watchdog_timer.setInterval(1000)
+        self._clock_watchdog_timer.timeout.connect(self.poll_clock_watchdog)
+        self._clock_watchdog_timer.start()
+
         logging.info("==== 启动 %s v%s ====", version.APP_NAME, version.VERSION)
 
         if snapshot_path:
             QTimer.singleShot(int(snapshot_delay * 1000),
                               lambda: self._take_snapshot(snapshot_path))
 
-    def on_worker_state(self, st: dict):
-        """SMTC 状态 → 通知内部时钟（暂停时冻结），再交给歌词窗口。"""
+    def _clock_track_label(self, key) -> str:
+        return (key[0] or "未在播放") if isinstance(key, tuple) and key else "未在播放"
+
+    def _reset_clock_for_track(self, old_key=None, new_key=None):
         try:
-            self.clock.note_status(st.get("status", "") if isinstance(st, dict) else "")
+            self.clock.reset_for_track()
+        except Exception:
+            pass
+        self._clock_reset_grace_until = time.monotonic() + 5.0
+        if old_key not in (None, ("", "")):
+            logging.info("内部时钟：切歌重置（%s -> %s），等待新歌样本",
+                         self._clock_track_label(old_key), self._clock_track_label(new_key))
+
+    def on_worker_state(self, st: dict):
+        """SMTC 状态 → 切歌时丢弃旧歌时钟样本，再通知内部时钟并交给歌词窗口。"""
+        st = st if isinstance(st, dict) else {}
+        title = str(st.get("title", "") or "").strip()
+        artist = str(st.get("artist", "") or "").strip()
+        status = str(st.get("status", "") or "")
+        pos_raw = st.get("position_ms")
+        try:
+            pos_ms = float(pos_raw) if pos_raw is not None else None
+        except (TypeError, ValueError):
+            pos_ms = None
+        track_key = (title, artist) if st.get("found") and title else None
+        if track_key is not None:
+            if self._clock_track_key is None:
+                self._clock_track_key = track_key
+            elif track_key != self._clock_track_key:
+                old_key = self._clock_track_key
+                self._clock_track_key = track_key
+                self._reset_clock_for_track(old_key, track_key)
+                self._clock_last_pos_ms = None
+            else:
+                # 同一首歌：自动回环/重播或拖回开头时 SMTC 位置从曲尾跳回开头，
+                # key 不变也要重置，否则旧歌样本会继续向曲尾外推。
+                prev = self._clock_last_pos_ms
+                if (status == "playing" and prev is not None and pos_ms is not None
+                        and prev > 3000.0 and pos_ms < 1500.0 and pos_ms < prev * 0.5):
+                    self._reset_clock_for_track(track_key, track_key)
+                    self._clock_last_pos_ms = None
+            if pos_ms is not None:
+                self._clock_last_pos_ms = pos_ms
+        # found=False / title 瞬时为空：保留上一首 key，不立即 reset，避免空帧抖动
+        # 丢弃刚建立的新歌样本；真正切到不同歌时上面的 key 比较会重置。
+        self._play_status = status
+        try:
+            self.clock.note_status(status, pos_ms)
         except Exception:
             pass
         self.window.apply_state(st)
+
+    def _clock_usable(self) -> bool:
+        try:
+            return self.clock.get_position_ms() is not None
+        except Exception:
+            return False
+
+    def poll_clock_watchdog(self):
+        """内部时钟不可用（无样本/超过外推上限）时记录告警，并低频尝试打开歌词页恢复采样。"""
+        if self._play_status != "playing":
+            self._clock_fallback = False
+            return
+        if time.monotonic() < self._clock_reset_grace_until:
+            # 切歌/回环刚重置时钟，等新歌样本经 SMTC 复核锁定，别立刻报回退/重开歌词页
+            return
+        if self._clock_usable():
+            if self._clock_fallback:
+                self._clock_fallback = False
+                logging.info("内部时钟已恢复外推，退出 SMTC 兜底")
+            return
+        if not self._clock_fallback:
+            self._clock_fallback = True
+            logging.warning("内部时钟不可用，已回退 SMTC 估算")
+        selected = set(lyrics.normalize_sources(self.settings.get("lyrics_sources")))
+        if (self.settings.get("auto_open_lyrics_page", False) and "apple" in selected):
+            now = time.monotonic()
+            if now - self._last_clock_open_req >= 20.0:
+                self._last_clock_open_req = now
+                try:
+                    self._lyrics_page_service.request()
+                    logging.info("内部时钟不可用：自动打开歌词页尝试恢复采样")
+                except Exception as e:
+                    logging.warning("内部时钟不可用时请求打开歌词页失败: %r", e)
 
     # ---------------- 菜单
 
@@ -512,9 +601,12 @@ class Controller(QObject):
         try:
             st = self.clock.status_text()
             samples = self.clock.sample_count()
-            if st.startswith("已连接"):
+            usable = self._clock_usable()
+            if st.startswith("已连接") and (self._play_status != "playing" or usable):
                 pid_part = st.split(" ")[1].strip("（）") if " " in st else ""
                 self.act_clock.setText(f"时钟模式：内部时钟（逐字高精度）  {pid_part} · 样本 {samples}")
+            elif st.startswith("已连接"):
+                self.act_clock.setText(f"时钟模式：兼容模式（SMTC 估算）  内部时钟无新样本 · 样本 {samples}")
             else:
                 short = st
                 if short.startswith("挂接失败"):
@@ -942,6 +1034,7 @@ class Controller(QObject):
         try:
             self._am_state_timer.stop()
             self._next_prefetch_timer.stop()
+            self._clock_watchdog_timer.stop()
         except Exception:
             pass
         try:

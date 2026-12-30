@@ -39,8 +39,11 @@ BLOCK_SIZE = 0x2000
 TRAMP_OFF = 0x200
 DATA_OFF = 0x400
 MAGIC_OFF = 0x38
-MAX_EXTRAP_S = 1.8            # 无新样本时最多外推 1.8 秒（正常约每 1.02 秒来一批样本）
+MAX_EXTRAP_S = 4 * 3600.0     # 样本只来一批时也可按 QPC 持续外推（内部时钟与 QPC 严格同步）；超过 4 小时才判失效
 POLL_INTERVAL = 0.02
+MIN_TIMESCALE = 100           # 过滤切歌瞬间 1Hz/异常低 timescale 的伪 timebase 样本
+ZERO_STUCK_S = 0.15           # 连续两次 0 位置间隔超过此值视为“卡死在 0”的伪 timebase
+SMTC_MATCH_TOL_S = 4.0        # 候选/锁定 timebase 位置须与 SMTC 进度一致（防切到歌词动画等伪 timebase）
 REATTACH_EVERY = 2.0
 TB_LOCK_CONFIRM_N = 2         # 连续 2 个同 tb 样本才锁定主播放 timebase
 TB_SWITCH_STALE_S = 1.5       # 锁定 tb 静默超过此时长才允许切换
@@ -295,7 +298,7 @@ class InternalClock:
     """后台线程挂接 AMPLibraryAgent 的 CMTimebase 时钟，供歌词窗口每帧查询。"""
 
     def __init__(self):
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stop_evt = threading.Event()
         self._thread = None
         # 样本状态
@@ -304,14 +307,30 @@ class InternalClock:
         self._qpc = 0
         self._seq = 0
         self._seen = 0
+        self._track_gen = 0        # 切歌代数：防止 reset 瞬间正在处理的旧歌样本写回
         # 播放 timebase 锁定：CMTimebaseGetTime 是公共导出，需忽略其他 CMTimebase 的调用样本
         self._tb_lock = None
         self._tb_last_t = 0.0
         self._tb_pending = None
         self._tb_pending_n = 0
+        self._tb_pending_pos = None
+        self._tb_pending_q = 0
         self._tb_switch = None
         self._tb_switch_n = 0
+        self._tb_switch_pos = None
+        self._tb_switch_q = 0
+        # 候选 timebase 池：{tb: {"pos", "q", "seq", "n", "at"}}
+        # 真实播放 timebase 往往只在拖动/切歌时被 Apple Music 采样一次（连发 2~4 帧），
+        # 而 SMTC 进度在快速拖动后可能滞后几十秒；因此候选不因瞬时不一致丢弃，
+        # 等 SMTC 追上后再复核并锁定。伪 timebase（歌词动画/卡死 0）永远不会被 SMTC 追上。
+        self._tb_cands = {}
+        self._locked_pos = None
+        self._locked_q = 0
+        self._last_sample_t = 0.0
         self._smtc_status = ""
+        self._smtc_pos_s = None
+        self._smtc_pos_q = 0
+        self._smtc_first_t = 0.0
         # 连接状态
         self._h = None
         self._pid = None
@@ -367,14 +386,99 @@ class InternalClock:
             return None
         return max(0.0, (pos_s + dt) * 1000.0)
 
-    def note_status(self, status: str):
-        """SMTC 播放状态（playing / paused / stopped …），由控制器在每次 SMTC 更新时调用。"""
-        if status:
-            self._smtc_status = status
+    def note_status(self, status: str, pos_ms=None):
+        """SMTC 播放状态/位置（playing / paused / stopped …），由控制器在每次 SMTC 更新时调用。
+
+        内部样本可能只在界面交互时批量出现；用 SMTC 状态在暂停/恢复瞬间冻结或续跑外推，
+        并在外部拖动进度导致与估算偏差超过 2.5 秒时用 SMTC 位置重新锚定。
+        """
+        now_q = qpc_now()
+        with self._lock:
+            prev = self._smtc_status
+            if status:
+                fresh_sample = bool(
+                    self._has_sample and self._last_sample_t
+                    and time.monotonic() - self._last_sample_t <= 2.0
+                )
+                if self._has_sample:
+                    if prev == "playing" and status != "playing":
+                        dt = max(0.0, (now_q - self._qpc) / QPC_FREQ)
+                        if dt <= MAX_EXTRAP_S:
+                            self._pos_s += dt
+                        self._qpc = now_q
+                    elif prev != "playing" and status == "playing":
+                        self._qpc = now_q
+                    if pos_ms is not None and not fresh_sample:
+                        sm = max(0.0, float(pos_ms) / 1000.0)
+                        if status == "playing" and prev == "playing":
+                            dt = max(0.0, (now_q - self._qpc) / QPC_FREQ)
+                            cur = self._pos_s + dt if dt <= MAX_EXTRAP_S else self._pos_s
+                            if abs(sm - cur) > 2.5:
+                                self._pos_s = sm
+                                self._qpc = now_q
+                        elif status != "playing" and abs(sm - self._pos_s) > 2.0:
+                            self._pos_s = sm
+                            self._qpc = now_q
+                self._smtc_status = status
+                if pos_ms is not None:
+                    if self._smtc_pos_s is None:
+                        self._smtc_first_t = time.monotonic()
+                    self._smtc_pos_s = max(0.0, float(pos_ms) / 1000.0)
+                    self._smtc_pos_q = now_q
+        if status and pos_ms is not None and self._tb_cands:
+            # SMTC 首次/后续位置到达后立刻复核候选，避免 need_smtc 候选在 SMTC 尚未
+            # 初始化时因 15 秒过期被丢掉（复用旧挂接且暂无新样本的场景）。
+            try:
+                self._verify_pending()
+            except Exception:
+                pass
+
+    def _smtc_expected_s(self, at_qpc=None):
+        with self._lock:
+            if self._smtc_pos_s is None:
+                return None
+            exp = self._smtc_pos_s
+            if self._smtc_status == "playing" and self._smtc_pos_q:
+                q = qpc_now() if at_qpc is None else at_qpc
+                exp += (q - self._smtc_pos_q) / QPC_FREQ
+            return max(0.0, exp)
 
     def sample_count(self):
         with self._lock:
             return self._seen
+
+    def reset_for_track(self):
+        """切歌：丢弃上一首的样本与 timebase 锁定，避免旧歌位置继续外推到新歌。
+
+        共享块里已存在的历史样本属于上一首/旧状态：把 _seq 对齐到共享块当前序号
+        跳过它们（未挂接/测试场景保持原 _seq）；等新歌产生新样本后，再走候选池 +
+        SMTC 复核重新锁定。SMTC 状态与位置保留给回退使用。
+        """
+        with self._lock:
+            self._track_gen += 1
+            self._has_sample = False
+            self._pos_s = 0.0
+            self._qpc = 0
+            self._last_sample_t = 0.0
+            self._reset_timebase_lock()
+            if self._h and self._data_va:
+                try:
+                    head = _rpm(self._h, self._data_va, 16)
+                    if head:
+                        self._seq = struct.unpack_from("<Q", head, 0)[0]
+                except Exception:
+                    pass
+
+    def sample_age(self):
+        """距最近一次有效内部时钟样本的秒数；无样本返回 None。"""
+        with self._lock:
+            if not self._has_sample or not self._last_sample_t:
+                return None
+            return max(0.0, time.monotonic() - self._last_sample_t)
+
+    def is_fresh(self, max_age=MAX_EXTRAP_S):
+        age = self.sample_age()
+        return age is not None and age <= max_age
 
     # ---------------- 后台线程
 
@@ -400,23 +504,147 @@ class InternalClock:
                     self._handle_detached()
                     continue
                 seq, q, val, ts, flags, epoch, tb, magic = struct.unpack_from("<QQqQQqQI", raw, 0)
-                if seq != self._seq:
-                    self._on_sample(seq, q, val, ts, flags, tb)
+                with self._lock:
+                    seq_cur = self._seq
+                    gen = self._track_gen
+                if seq != seq_cur:
+                    self._on_sample(seq, q, val, ts, flags, tb, gen=gen)
+                if self._tb_cands:
+                    self._verify_pending()
                 self._stop_evt.wait(POLL_INTERVAL)
         finally:
             # 单一所有者清理：无论正常停止还是异常退出，都由本线程恢复入口/关句柄
             self._cleanup(detach_target=True)
 
     def _reset_timebase_lock(self):
-        self._tb_lock = None
-        self._tb_last_t = 0.0
-        self._tb_pending = None
-        self._tb_pending_n = 0
+        with self._lock:
+            self._tb_lock = None
+            self._tb_last_t = 0.0
+            self._tb_pending = None
+            self._tb_pending_n = 0
+            self._tb_pending_pos = None
+            self._tb_pending_q = 0
+            self._tb_switch = None
+            self._tb_switch_n = 0
+            self._tb_switch_pos = None
+            self._tb_switch_q = 0
+            self._tb_cands = {}
+            self._locked_pos = None
+            self._locked_q = 0
+
+    @staticmethod
+    def _zero_stuck(prev_pos, prev_q, pos_s, q):
+        """同一 timebase 连续两次都停在 0 且间隔足够长 → 伪 timebase。"""
+        if pos_s != 0.0 or prev_pos != 0.0 or not prev_q or not q:
+            return False
+        return (q - prev_q) / QPC_FREQ >= ZERO_STUCK_S
+
+    def _stuck(self, prev_pos, prev_q, pos_s, q):
+        """同一 timebase 连续样本位置几乎不变且跨过阈值：卡死伪时钟。
+
+        0 值无论播放状态都算卡死（兼容旧行为）；非零值只在 SMTC 明确为 playing
+        时才算卡死，避免暂停期间把正常冻结的播放时钟误判为伪时钟。
+        """
+        if prev_pos is None or not prev_q or not q:
+            return False
+        if (q - prev_q) / QPC_FREQ < ZERO_STUCK_S:
+            return False
+        if abs(pos_s - prev_pos) > 0.02:
+            return False
+        if pos_s == 0.0 and prev_pos == 0.0:
+            return True
+        with self._lock:
+            return self._smtc_status == "playing"
+
+    def _candidate_matches_smtc(self, c, at_qpc=None):
+        """候选样本按 QPC 外推到 at_qpc 后，是否与 SMTC 进度吻合（允许 SMTC 未知）。"""
+        exp = self._smtc_expected_s(at_qpc)
+        if exp is None:
+            return not c.get("need_smtc", False)
+        q = qpc_now() if at_qpc is None else at_qpc
+        with self._lock:
+            playing = self._smtc_status == "playing"
+        cur = c["pos"] + (max(0.0, (q - c["q"]) / QPC_FREQ) if playing else 0.0)
+        return abs(cur - exp) <= SMTC_MATCH_TOL_S
+
+    def _promote_timebase(self, tb, c, now, switched=False):
+        """把已通过 SMTC 复核的候选 timebase 提升为锁定主时钟。"""
+        old = self._tb_lock
+        if switched and old is not None:
+            logging.warning("内部时钟：timebase 切换 0x%X -> 0x%X（原 tb 超过 %.1fs 无样本，SMTC 复核通过）",
+                            old, tb, TB_SWITCH_STALE_S)
+        else:
+            exp = self._smtc_expected_s(c["q"])
+            if exp is not None:
+                logging.info("内部时钟：锁定 timebase 0x%X（SMTC 复核偏差 %+.2fs）",
+                             tb, c["pos"] - exp)
+            else:
+                logging.info("内部时钟：锁定 timebase 0x%X", tb)
+        self._tb_lock = tb
+        self._tb_last_t = now
+        self._tb_cands = {}
+        self._locked_pos = c["pos"]
+        self._locked_q = c["q"]
         self._tb_switch = None
         self._tb_switch_n = 0
+        self._tb_switch_pos = None
+        self._tb_switch_q = 0
+        with self._lock:
+            self._seen += 1
+            self._has_sample = True
+            # 只单调推进序号：候选的 seq 可能早于已处理过的最新样本，
+            # 回写旧值会让共享块里的新样本被误判为重复/重放。
+            self._seq = max(self._seq, int(c.get("seq", self._seq)))
+            self._qpc = c["q"]
+            self._pos_s = c["pos"]
+            self._last_sample_t = now
 
-    def _on_sample(self, seq, q, val, ts, flags, tb=0):
-        if ts == 0 or (flags & 1) == 0:      # kCMTimeFlags_Valid
+    def _verify_pending(self, at_qpc=None):
+        with self._lock:
+            self._verify_pending_locked(at_qpc)
+
+    def _verify_pending_locked(self, at_qpc=None):
+        """周期性复核候选 timebase：等 SMTC 追上拖动后的真实位置再锁定，避免永久回退 SMTC。"""
+        now = time.monotonic()
+        now_q = qpc_now() if at_qpc is None else at_qpc
+        smtc_known = self._smtc_pos_s is not None
+        # 清理过老候选（伪 timebase 等不到 SMTC 吻合）；need_smtc 候选在 SMTC
+        # 尚未给过任何位置前不按 15 秒过期，等 note_status 首帧到达后立即复核。
+        for k in list(self._tb_cands.keys()):
+            c = self._tb_cands[k]
+            if c.get("need_smtc"):
+                if not smtc_known:
+                    continue
+                # 等到 SMTC 首帧后才开始计算这 15 秒等待期
+                ref = max(c.get("at", now), self._smtc_first_t or 0.0)
+                if now - ref > 15.0:
+                    self._tb_cands.pop(k, None)
+            elif now - c.get("at", now) > 15.0:
+                self._tb_cands.pop(k, None)
+        lock = self._tb_lock
+        for tb, c in list(self._tb_cands.items()):
+            if lock is not None:
+                if tb == lock:
+                    continue
+                if now - self._tb_last_t < TB_SWITCH_STALE_S:
+                    continue
+            if c.get("n", 0) < TB_LOCK_CONFIRM_N:
+                continue
+            if self._candidate_matches_smtc(c, now_q):
+                self._promote_timebase(tb, c, now, switched=(lock is not None))
+                return
+
+    def _on_sample(self, seq, q, val, ts, flags, tb=0, gen=None):
+        with self._lock:
+            if gen is not None and gen != self._track_gen:
+                return
+            self._on_sample_locked(seq, q, val, ts, flags, tb)
+
+    def _on_sample_locked(self, seq, q, val, ts, flags, tb=0):
+        # 无论样本是否可用都推进已处理序号：候选阶段不能在 _run 里被同一 seq 反复喂入，
+        # 否则 c 的位置/QPC 永远停在第一帧；SMTC 追上后也不会刷新，候选池无法锁定。
+        self._seq = seq
+        if ts < MIN_TIMESCALE or (flags & 1) == 0:   # kCMTimeFlags_Valid + 合理 timescale
             return
         pos_s = val / float(ts)
         if pos_s < -0.5 or pos_s > 24 * 3600.0:
@@ -424,49 +652,53 @@ class InternalClock:
         if pos_s < 0:
             pos_s = 0.0
         now = time.monotonic()
-        if self._tb_lock is None:
-            # 未锁定：等待同一 tb 连续出现，避免先来的零散错误 timebase 抢占
-            if tb == self._tb_pending:
-                self._tb_pending_n += 1
-            else:
-                self._tb_pending = tb
-                self._tb_pending_n = 1
-            if self._tb_pending_n < TB_LOCK_CONFIRM_N:
+        if self._tb_lock is not None and tb == self._tb_lock:
+            # 已锁定的真实播放时钟：样本位置是权威；SMTC 在快速拖动后会整体滞后，
+            # 不能再用 SMTC 即时位置否决/清空已锁定 timebase。
+            if self._stuck(self._locked_pos, self._locked_q, pos_s, q):
+                # 已锁定的 timebase 卡死在某个位置（0 或非零）：不刷新样本时间，
+                # 让它超龄后回退 SMTC / 等待真实 timebase 成为候选。
                 return
-            self._tb_lock = tb
+            if self._smtc_expected_s(q) is not None:
+                exp = self._smtc_expected_s(q)
+                if abs(pos_s - exp) > SMTC_MATCH_TOL_S:
+                    logging.debug("内部时钟：锁定 tb 0x%X 位置 %.2fs 与 SMTC %.2fs 偏差（拖动滞后，继续信任内部时钟）",
+                                  tb, pos_s, exp)
             self._tb_last_t = now
-            self._tb_pending = None
-            self._tb_pending_n = 0
-            logging.info("内部时钟：锁定 timebase 0x%X", tb)
-        elif tb == self._tb_lock:
-            self._tb_last_t = now
+            self._locked_pos = pos_s
+            self._locked_q = q
+            self._tb_cands.clear()
             self._tb_switch = None
             self._tb_switch_n = 0
+            self._tb_switch_pos = None
+            self._tb_switch_q = 0
+            with self._lock:
+                self._seen += 1
+                self._has_sample = True
+                self._seq = seq
+                self._qpc = q
+                self._pos_s = pos_s
+                self._last_sample_t = now
+            return
+
+        # 未锁定，或锁定的 timebase 静默后出现其他 tb：登记为候选，等 SMTC 复核后再锁定
+        if self._tb_lock is not None and now - self._tb_last_t < TB_SWITCH_STALE_S:
+            # 锁定 tb 仍活跃，其他 tb 的零散样本忽略
+            return
+        c = self._tb_cands.get(tb)
+        if c is None:
+            c = {"pos": pos_s, "q": q, "seq": seq, "n": 1, "at": now}
+            self._tb_cands[tb] = c
         else:
-            # 其他 tb 的样本默认忽略；只有锁定 tb 已静默超过阈值，才允许新 tb 连续确认后接管
-            if now - self._tb_last_t < TB_SWITCH_STALE_S:
-                self._tb_switch = None
-                self._tb_switch_n = 0
+            if self._stuck(c.get("pos"), c.get("q"), pos_s, q):
+                self._tb_cands.pop(tb, None)
                 return
-            if tb == self._tb_switch:
-                self._tb_switch_n += 1
-            else:
-                self._tb_switch = tb
-                self._tb_switch_n = 1
-            if self._tb_switch_n < TB_SWITCH_CONFIRM_N:
-                return
-            logging.warning("内部时钟：timebase 切换 0x%X -> 0x%X（原 tb 超过 %.1fs 无样本）",
-                            self._tb_lock, tb, TB_SWITCH_STALE_S)
-            self._tb_lock = tb
-            self._tb_last_t = now
-            self._tb_switch = None
-            self._tb_switch_n = 0
-        with self._lock:
-            self._seen += 1
-            self._has_sample = True
-            self._seq = seq
-            self._qpc = q
-            self._pos_s = pos_s
+            c.update({"pos": pos_s, "q": q, "seq": seq, "n": c.get("n", 0) + 1, "at": now})
+        # 最多保留最近 4 个候选，防止异常 tb 地址无限增长
+        if len(self._tb_cands) > 4:
+            for k in sorted(self._tb_cands, key=lambda x: self._tb_cands[x]["at"])[:-4]:
+                self._tb_cands.pop(k, None)
+        self._verify_pending()
 
     def _handle_detached(self):
         self._cleanup(detach_target=False)
@@ -474,6 +706,7 @@ class InternalClock:
         # 重置样本，避免用到旧时钟
         with self._lock:
             self._has_sample = False
+            self._last_sample_t = 0.0
             self._seq = 0
             self._seen = 0
         self._reset_timebase_lock()
@@ -521,18 +754,43 @@ class InternalClock:
                 data_va = blk + DATA_OFF
                 d = _rpm(h, data_va, 0x40)
                 if d and struct.unpack_from("<I", d, MAGIC_OFF)[0] == MAGIC:
-                    self._h = h
-                    handed_over = True
-                    self._pid = pid
-                    self._blk = blk
-                    self._data_va = data_va
-                    self._orig_prefix = None
-                    self._we_installed = False
-                    self._has_sample = False
-                    self._seen = 0
-                    self._reset_timebase_lock()
-                    initial = struct.unpack_from("<Q", d, 0)[0]
-                    self._seq = initial   # 跳过历史样本
+                    with self._lock:
+                        self._h = h
+                        handed_over = True
+                        self._pid = pid
+                        self._blk = blk
+                        self._data_va = data_va
+                        self._orig_prefix = None
+                        self._we_installed = False
+                        self._has_sample = False
+                        self._seen = 0
+                        self._reset_timebase_lock()
+                        initial, hq, hval, hts, hflags, hepoch, htb, _hm = struct.unpack_from("<QQqQQqQI", d, 0)
+                        self._seq = initial   # 跳过历史样本，但若样本仍新鲜可交给 SMTC 复核后复用
+                        try:
+                            if (htb and hts >= MIN_TIMESCALE and (hflags & 1) and
+                                    0 <= hval / float(hts) <= 24 * 3600.0):
+                                age = (qpc_now() - hq) / QPC_FREQ
+                                # 只复用最近 3 秒内的历史样本；更老的样本可能属于上一首/旧会话，
+                                # 即使位置碰巧与当前 SMTC 吻合也会带入错误偏移。
+                                pos_seed = max(0.0, hval / float(hts))
+                                if 0.0 <= age <= min(MAX_EXTRAP_S, 3.0):
+                                    self._tb_cands[htb] = {
+                                        "pos": pos_seed, "q": hq, "seq": initial,
+                                        "n": TB_LOCK_CONFIRM_N, "at": time.monotonic(), "need_smtc": True,
+                                    }
+                                else:
+                                    # 旧样本本身过了 3 秒，但只要它仍与当前 SMTC 进度吻合（例如暂停
+                                    # 后重启程序 / 歌词页关闭不再采样），就以当前 QPC 重新锚定并锁定，
+                                    # 不再因为“复用旧 hook 无新样本”整首歌退化为 SMTC 粗估。
+                                    exp_now = self._smtc_expected_s()
+                                    if exp_now is not None and abs(pos_seed - exp_now) <= SMTC_MATCH_TOL_S:
+                                        self._tb_cands[htb] = {
+                                            "pos": pos_seed, "q": qpc_now(), "seq": initial,
+                                            "n": TB_LOCK_CONFIRM_N, "at": time.monotonic(), "need_smtc": False,
+                                        }
+                        except Exception:
+                            self._tb_cands = {}
                     self._set_state("已连接 pid=%d（复用已有挂接，共享块 0x%X）" % (pid, blk), log=True)
                     return
                 raise _AttachError("入口已被其他程序修改")

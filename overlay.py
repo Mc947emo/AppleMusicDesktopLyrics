@@ -780,16 +780,21 @@ class LyricsWindow(QWidget):
 
         if album and not self._album:
             self._album = album
-        if status != self._status:
-            self._status = status
-            if status == "playing":
-                self._last_paint_t = time.monotonic()
         dur = float(st.get("duration_ms", 0.0) or 0.0)
         if dur > 0:
             self._duration_ms = dur
-        self._anchor_ms = float(st.get("position_ms", 0.0))
-        self._anchor_t = float(st.get("ts", time.monotonic()))
+        self._update_smtc_anchor(float(st.get("position_ms", 0.0) or 0.0),
+                                 status, float(st.get("ts", time.monotonic()) or time.monotonic()))
         self.update()
+
+    def _update_smtc_anchor(self, pos_ms: float, status: str, now: float):
+        """SMTC 兜底：SmtcWorker 的 position_ms 已按 last_updated_time 平滑为准，直接连续跟随。"""
+        status_changed = (status != self._status)
+        self._status = status
+        if status_changed and status == "playing":
+            self._last_paint_t = time.monotonic()
+        self._anchor_ms = max(0.0, float(pos_ms))
+        self._anchor_t = float(now)
 
     # ------------------------------------------------------------ 时间同步
 
@@ -1172,15 +1177,20 @@ class LyricsWindow(QWidget):
         }
 
     def _draw_interlude_dots(self, p: QPainter, cx: float, y: float, h: float, fs: float,
-                             pos_ms: float, start_ms: float, end_ms: float, bounce: bool = True):
+                             pos_ms: float, start_ms: float, end_ms: float, bounce: bool = True,
+                             max_width: float | None = None):
         """Apple Music 风格间奏 ••• 动效（按小窗逐帧录屏实测复刻）：
         三个圆点随间奏进度从左到右依次点亮，同时整组做约 3.8s 周期的呼吸脉冲——
-        变亮、变大、向两侧散开，回落时变暗、缩小、向中间收拢。"""
+        变亮、变大、向两侧散开，回落时变暗、缩小、向中间收拢。
+        max_width 用于竖排列：脉冲散开时不能超出列宽，避免挤到相邻歌词列。"""
         halo = max(1.8, fs * 0.05)
         cy = y + h * 0.5
         if not bounce:
             d = max(7.0, fs * 0.46)
             spacing = max(11.0, fs * 0.72)
+            if max_width is not None:
+                d = min(d, max_width * 0.30)
+                spacing = min(spacing, max(0.0, (max_width - d - 2.0 * halo) / 2.0))
             p.setPen(Qt.PenStyle.NoPen)
             for i in range(3):
                 px = cx + (i - 1) * spacing
@@ -1195,6 +1205,11 @@ class LyricsWindow(QWidget):
         pulse = 0.5 - 0.5 * math.cos(2.0 * math.pi * ((t_ms + INTERLUDE_PULSE_PHASE_MS) / INTERLUDE_PULSE_MS))
         dmax = fs * 0.66
         spmax = fs * 0.98
+        if max_width is not None:
+            dmax = min(dmax, max_width * 0.30)
+            spmax = max(0.0, (max_width - dmax - 2.0 * halo) / 2.0)
+            if spmax <= 0:
+                spmax = 0.0
         spacing = spmax * (0.72 + 0.28 * pulse)
         p.setPen(Qt.PenStyle.NoPen)
         lit_windows = ((0.00, 0.42), (0.40, 0.40), (0.72, 0.28))
@@ -1336,6 +1351,18 @@ class LyricsWindow(QWidget):
             blocks.append(w)
         blocks.sort(reverse=True)
         top2 = sum(blocks[:2]) + (gap if len(blocks) > 1 else 0.0)
+        # 前奏/间奏竖排会同时显示「•••」列 + 下一句预览列，定框时预留以免圆点被裁切。
+        # 口径与 _pick_rows 一致：第一句之前（前奏）无论时长都算；后续句间空隙 >= 阈值才算。
+        has_interlude = False
+        prev_end = 0.0
+        for i, ln in enumerate(self._lines):
+            t = float(ln.get("t", 0))
+            if (i == 0 and t > 0.0) or (i > 0 and t - prev_end >= INTERLUDE_GAP_MS):
+                has_interlude = True
+                break
+            prev_end = max(prev_end, float(ln.get("e", 0)))
+        if has_interlude and blocks:
+            top2 = max(top2, fs * 1.5 + gap + blocks[0])
         hc = self._vert_header_col()
         hdr_w = hc["width"] if hc else 0.0
         return int(VERT_MARGIN * 2 + hdr_w + (gap if hc else 0.0) + top2)
@@ -1442,23 +1469,31 @@ class LyricsWindow(QWidget):
 
         def add_col(cells, font, fm, kind, color, stroke, outline, hilite=None):
             if not cells:
-                return
+                return []
+            added = []
             groups, cur, h = [], [], 0.0
-            for c in cells:
-                ch_h = c["base"] * factor + c["gap"]
-                if cur and h + ch_h > max_col_h:
+            if kind == "interlude":
+                # 间奏三点必须保持单列，避免小屏/大字号被换列拆成「部分点列+部分占位」
+                groups = [list(cells)]
+            else:
+                for c in cells:
+                    ch_h = c["base"] * factor + c["gap"]
+                    if cur and h + ch_h > max_col_h:
+                        groups.append(cur)
+                        cur, h = [], 0.0
+                    cur.append(c)
+                    h += ch_h
+                if cur:
                     groups.append(cur)
-                    cur, h = [], 0.0
-                cur.append(c)
-                h += ch_h
-            if cur:
-                groups.append(cur)
             for g in groups:
                 width = max(fm.horizontalAdvance(c["text"]) for c in g) * factor
                 height = sum(c["base"] * factor + c["gap"] for c in g)
-                cols.append({"cells": g, "font": font, "fm": fm, "kind": kind, "color": color,
-                             "stroke": stroke, "outline": outline, "hilite": hilite,
-                             "width": width, "height": height})
+                col = {"cells": g, "font": font, "fm": fm, "kind": kind, "color": color,
+                       "stroke": stroke, "outline": outline, "hilite": hilite,
+                       "width": width, "height": height}
+                cols.append(col)
+                added.append(col)
+            return added
 
         def mkfont(px, weight):
             cache = getattr(self, "_v_font_cache", None)
@@ -1498,8 +1533,15 @@ class LyricsWindow(QWidget):
                     ph_px = max(18, int(fs * (1.18 if kind == "interlude" else 0.72)))
                     f, fm = mkfont(ph_px, QFont.Weight.Bold)
                     txt = ln["text"].replace(" ", "") if kind == "interlude" else ln["text"]
-                    add_col(self._vert_cells_plain(txt, f, fm), f, fm, "placeholder", C_DIM,
+                    added_cols = add_col(self._vert_cells_plain(txt, f, fm), f, fm, 
+                            "interlude" if kind == "interlude" else "placeholder", C_DIM,
                             max(2.6, fs * 0.07), 175)
+                    if kind == "interlude" and added_cols:
+                        # 竖排列按歌词字号较小比例画间奏点，固定列宽以容纳三点脉冲散开
+                        for col in added_cols:
+                            col["width"] = fs * 1.5
+                            col["span_start"] = ln.get("span_start", 0.0)
+                            col["span_end"] = ln.get("span_end", 0.0)
                     continue
                 words = ln.get("w")
                 f, fm = mkfont(fs, QFont.Weight.Bold)   # 未唱与在唱同字号
@@ -1613,7 +1655,13 @@ class LyricsWindow(QWidget):
             cw = col["width"]
             cx = (x + cw / 2.0) if ltr else (x - cw / 2.0)
             x += (cw + col_gap) if ltr else -(cw + col_gap)
-            self._draw_vert_col(p, col, cx, pos, bounce)
+            if col["kind"] == "interlude":
+                self._draw_interlude_dots(
+                    p, cx, VERT_MARGIN, col["height"], fs * 0.52, pos,
+                    col.get("span_start", 0.0), col.get("span_end", 0.0),
+                    bounce=bounce, max_width=cw)
+            else:
+                self._draw_vert_col(p, col, cx, pos, bounce)
         if hc:
             p.restore()
 

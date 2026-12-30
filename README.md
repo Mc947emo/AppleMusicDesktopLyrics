@@ -6,7 +6,17 @@
 
 **演示视频**：[B站 · AppleMusic桌面歌词](https://www.bilibili.com/video/BV1AkUUzUEQY/)
 
-当前版本：**R1.2.0（正式版）**
+当前版本：**R1.2.1（正式版，基于 R1.2.0）**
+
+> R1.2.1：
+> - 修复内部时钟误锁到歌词动画等伪 timebase 导致歌词跳回前奏/乱跳的问题：候选 timebase 需等待 SMTC 进度复核后才锁定，锁定后不再因快速拖动造成的 SMTC 滞后被误丢；复用旧挂接时也会把近期历史样本交给 SMTC 复核
+> - 修复 SMTC 原始位置在会话恢复/拖动后补发前跳时未及时重锚造成歌词持续偏慢的问题
+> - 修复暂停/恢复或短暂切换播放状态时位置跳回旧样本的问题：暂停冻结在暂停瞬间位置，拖动进度或切歌后按 SMTC 平滑位置重新对齐
+> - 修复内部时钟失效回退 SMTC 时重复重置锚点造成偏慢或抖动的问题，直接跟随已平滑的 SMTC 进度，并降低歌词页自动重开频率
+> - 修复竖排歌词前奏/间奏「···」不跳动的问题，竖排也支持呼吸脉冲动效
+> - 修复切歌时继承上一首的内部时钟样本/锁定导致新歌整首歌词偏移、间奏点与逐字高亮错位的问题：切歌立即丢弃旧歌样本，等待新歌样本重新经 SMTC 复核锁定
+> - 修复复用已有内部时钟挂接后整首歌没有新样本、只能退回 SMTC 粗估导致歌词偏慢的问题：候选阶段正确推进样本序号，并允许与当前 SMTC 进度吻合的旧样本在程序重启后重新锚定锁定
+> - 适配所有播放时钟路径：Apple Music 写入 SMTC 的 position 实测比真实播放慢约 1.0~2.0 秒（均值约 1.5 秒）且整秒刷新会周期补跳；曲目开头 raw=0 锚定后改用单调钟走完整首（不再被整秒跳变/补跳拉慢），中途挂载、拖动或回环按实测滞后补偿并持续学习当前滞后量，解决流媒体 DRM 歌曲（如《范特西 (Live)》）没有 CoreMedia 内部时钟时歌词整体偏慢的问题
 
 > R1.2.0：
 > - 新增网易云音乐逐字歌词支持（逐字跳动、逐字高亮与翻译同步）
@@ -79,7 +89,7 @@
 
 ## 下载与使用
 
-1. 到本仓库 **Releases** 页面下载 `AppleMusicDesktopLyrics-R1.2.0.exe`（单文件，约 60 MB，免安装，不需要 Python；与本地构建的 `dist\AppleMusic桌面歌词R1.2.0.exe` 完全相同）
+1. 到本仓库 **Releases** 页面下载 `AppleMusicDesktopLyrics-R1.2.1.exe`（单文件，约 60 MB，免安装，不需要 Python）
 2. 把 exe 放到**可写目录**（桌面、D 盘任意文件夹等；不要放 `Program Files`，否则设置和歌词缓存无法保存）
 3. 打开**微软商店版 Apple Music** 并登录，播放歌曲
 4. 双击 exe，托盘出现红色「词」图标，歌词窗出现在屏幕下方居中
@@ -144,13 +154,13 @@ python main.py
 build.bat
 ```
 
-关键参数：`--collect-all winrt --collect-all zhconv --collect-all capstone --collect-all comtypes`（PyWinRT 投影表、zhconv 词典、capstone 本地库、comtypes 的 UIAutomation 包装模块都是数据/二进制文件，漏了打包版会缺功能）；输出 `dist\AppleMusic桌面歌词R1.2.0.exe`。
+关键参数：`--collect-all winrt --collect-all zhconv --collect-all capstone --collect-all comtypes`（PyWinRT 投影表、zhconv 词典、capstone 本地库、comtypes 的 UIAutomation 包装模块都是数据/二进制文件，漏了打包版会缺功能）；输出 `dist\AppleMusic桌面歌词R1.2.1.exe`。
 
 ### 自测
 
 ```bat
-AppleMusic桌面歌词R1.2.0.exe --diag diag.txt        :: 自检 SMTC / zhconv / qrc_codec / capstone / 内部时钟 / 窗口控制 / UIAutomation / 开机自启
-AppleMusic桌面歌词R1.2.0.exe --snapshot out.png --delay 8   :: 运行 8 秒后把歌词窗渲染成 PNG 再退出
+AppleMusic桌面歌词R1.2.1.exe --diag diag.txt        :: 自检 SMTC / zhconv / qrc_codec / capstone / 内部时钟 / 窗口控制 / UIAutomation / 开机自启
+AppleMusic桌面歌词R1.2.1.exe --snapshot out.png --delay 8   :: 运行 8 秒后把歌词窗渲染成 PNG 再退出
 ```
 
 ---

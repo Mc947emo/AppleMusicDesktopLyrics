@@ -257,7 +257,7 @@ import config as cfg
 import version as ver
 import amqueue as aq
 
-check("R1.2.0 版本号", ver.VERSION == "R1.2.0")
+check("R1.2.1 版本号", ver.VERSION == "R1.2.1")
 check("歌词库默认全部启用", list(cfg.DEFAULTS["lyrics_sources"]) == list(cfg.LYRIC_SOURCE_KEYS))
 check("歌词库设置默认值", cfg.DEFAULTS["auto_open_lyrics_page"] is False
       and cfg.DEFAULTS["compare_lyric_sources"] is False)
@@ -636,6 +636,252 @@ try:
     check("网易云v1使用更短超时", len(_v1) == 1 and _v1[0][1] <= 4.0)
 finally:
     ly._get_json = _orig_get_json
+
+# ---- 12 T1.2.1：内部时钟拒绝伪 timebase + SMTC 连续锚定 + 竖排间奏点脉冲
+_clk2 = ac.InternalClock()
+_q1 = ac.qpc_now()
+_clk2._on_sample(1, _q1, 0, 1, 1, 0xDEAD)
+_clk2._on_sample(2, _q1 + int(ac.QPC_FREQ * 0.3), 0, 1, 1, 0xDEAD)
+check("内部时钟拒绝1Hz伪timebase", _clk2._tb_lock is None and not _clk2._has_sample)
+_clk2._on_sample(3, _q1, 0, 1_000_000, 1, 0xD00D)
+_clk2._on_sample(4, _q1 + int(ac.QPC_FREQ * 0.3), 0, 1_000_000, 1, 0xD00D)
+check("内部时钟拒绝卡死在0的伪timebase", _clk2._tb_lock is None and not _clk2._has_sample)
+_clk2._on_sample(5, _q1, 0, 1_000_000, 1, 0xAAA)
+_clk2._on_sample(6, _q1 + int(ac.QPC_FREQ * 0.3), 300_000, 1_000_000, 1, 0xAAA)
+check("内部时钟正常推进timebase可锁定",
+      _clk2._tb_lock == 0xAAA and _clk2._has_sample and abs(_clk2._pos_s - 0.3) < 0.01
+      and _clk2.is_fresh(2.0))
+_clk2._on_sample(7, _q1 + int(ac.QPC_FREQ * 0.6), 0, 1_000_000, 1, 0xAAA)
+_t7 = _clk2._last_sample_t
+_clk2._on_sample(8, _q1 + int(ac.QPC_FREQ * 1.0), 0, 1_000_000, 1, 0xAAA)
+check("已锁定timebase卡死0不刷新样本时间",
+      _clk2._last_sample_t == _t7 and _clk2._pos_s == 0.0)
+
+# T1.2.1 追加：候选 timebase 位置须和 SMTC 进度吻合；长停顿可外推；暂停冻结在真实位置
+_clk3 = ac.InternalClock()
+_q3 = ac.qpc_now()
+_clk3.note_status("playing", 36000.0)
+_clk3._on_sample(1, _q3, 1_360_000_000, 1_000_000_000, 1, 0xBAD)
+check("被拒绝的候选样本也推进已处理序号", _clk3._seq == 1)
+_clk3._on_sample(2, _q3 + int(ac.QPC_FREQ * 0.2), 1_360_000_000, 1_000_000_000, 1, 0xBAD)
+check("内部时钟拒绝与SMTC位置偏差过大的伪timebase",
+      _clk3._tb_lock is None and not _clk3._has_sample)
+_clk3._on_sample(3, _q3, 36_000_000_000, 1_000_000_000, 1, 0x600D)
+_clk3._on_sample(4, _q3 + int(ac.QPC_FREQ * 0.2), 36_200_000_000, 1_000_000_000, 1, 0x600D)
+check("内部时钟接受与SMTC位置吻合的timebase",
+      _clk3._tb_lock == 0x600D and _clk3._has_sample)
+_clk4 = ac.InternalClock()
+_q4 = ac.qpc_now() - int(ac.QPC_FREQ * 5.0)
+_clk4.note_status("playing", 55000.0)
+_clk4._on_sample(1, _q4, 50_000_000_000, 1_000_000_000, 1, 0xCAFE)
+_clk4._on_sample(2, _q4 + int(ac.QPC_FREQ * 0.1), 50_100_000_000, 1_000_000_000, 1, 0xCAFE)
+_p4 = _clk4.get_position_ms()
+check("内部时钟无新样本超过2秒仍可QPC外推", _p4 is not None and abs(_p4 - 55000.0) < 300.0)
+_clk4.note_status("paused", 55200.0)
+_p4p = _clk4.get_position_ms()
+check("内部时钟暂停冻结在暂停时位置", _p4p is not None and abs(_p4p - 55200.0) < 500.0)
+
+# T1.2.2：拖动时 SMTC 滞后不否决已锁定 timebase；未锁定候选等 SMTC 追上后复核锁定
+_clk5 = ac.InternalClock()
+_q5 = ac.qpc_now() - int(ac.QPC_FREQ * 0.3)
+_clk5.note_status("playing", 25000.0)
+_clk5._on_sample(1, _q5, 25_000_000_000, 1_000_000_000, 1, 0x777)
+_clk5._on_sample(2, _q5 + int(ac.QPC_FREQ * 0.1), 25_100_000_000, 1_000_000_000, 1, 0x777)
+check("拖动前正常锁定timebase", _clk5._tb_lock == 0x777 and _clk5._has_sample)
+_clk5._on_sample(3, _q5 + int(ac.QPC_FREQ * 0.2), 60_000_000_000, 1_000_000_000, 1, 0x777)
+_p5 = _clk5.get_position_ms()
+check("SMTC滞后时不丢弃已锁定timebase并跟随真实拖动位置",
+      _clk5._tb_lock == 0x777 and _clk5._has_sample and abs(_p5 - 60000.0) < 300.0)
+_clk6 = ac.InternalClock()
+_clk6.note_status("playing", 26000.0)
+_q6 = ac.qpc_now() - int(ac.QPC_FREQ * 0.3)
+_clk6._on_sample(1, _q6, 60_000_000_000, 1_000_000_000, 1, 0x888)
+_clk6._on_sample(2, _q6 + int(ac.QPC_FREQ * 0.1), 60_100_000_000, 1_000_000_000, 1, 0x888)
+check("拖动瞬间SMTC未追上的真实timebase先保留候选不误判伪时钟",
+      _clk6._tb_lock is None and not _clk6._has_sample)
+_clk6.note_status("playing", 60000.0)
+_clk6._verify_pending()
+check("SMTC追上后候选timebase复核锁定并采用真实位置",
+      _clk6._tb_lock == 0x888 and _clk6._has_sample and abs(_clk6._pos_s - 60.1) < 0.2)
+_clk7 = ac.InternalClock()
+_clk7.note_status("playing", 60000.0)
+_q7 = ac.qpc_now() - int(ac.QPC_FREQ * 0.3)
+_clk7._on_sample(1, _q7, 1_360_000_000, 1_000_000_000, 1, 0x999)
+_clk7._on_sample(2, _q7 + int(ac.QPC_FREQ * 0.1), 1_360_000_000, 1_000_000_000, 1, 0x999)
+_clk7._verify_pending()
+check("与SMTC始终不吻合的伪timebase复核后仍不锁定",
+      _clk7._tb_lock is None and not _clk7._has_sample)
+
+# T1.2.2 追加：切歌必须丢弃上一首的样本/锁定（否则旧歌位置持续外推到新歌，歌词整首偏移）
+_clk8 = ac.InternalClock()
+_clk8.note_status("playing", 30000.0)
+_q8 = ac.qpc_now() - int(ac.QPC_FREQ * 0.3)
+_clk8._on_sample(1, _q8, 30_000_000_000, 1_000_000_000, 1, 0xABC)
+_clk8._on_sample(2, _q8 + int(ac.QPC_FREQ * 0.1), 30_100_000_000, 1_000_000_000, 1, 0xABC)
+check("切歌前旧歌timebase已锁定", _clk8._tb_lock == 0xABC and _clk8._has_sample)
+_clk8._seq = 20
+_clk8.note_status("playing", 55000.0)   # 新歌 SMTC 位置
+_clk8.reset_for_track()
+check("切歌reset清除旧歌样本与timebase锁定且返回None",
+      not _clk8._has_sample and _clk8._tb_lock is None
+      and _clk8.get_position_ms() is None and _clk8._seq == 20)
+_q8b = ac.qpc_now() - int(ac.QPC_FREQ * 0.25)
+_clk8._on_sample(21, _q8b, 55_000_000_000, 1_000_000_000, 1, 0xABC)
+_clk8._on_sample(22, _q8b + int(ac.QPC_FREQ * 0.1), 55_050_000_000, 1_000_000_000, 1, 0xABC)
+_p8 = _clk8.get_position_ms()
+check("新歌复用同一timebase句柄时重新走SMTC复核并采用新歌位置",
+      _clk8._tb_lock == 0xABC and _clk8._has_sample and abs(_p8 - 55000.0) < 400.0)
+
+# T1.2.1：SMTC 原始位置突发前跳（会话恢复/拖动后补发）时即使 last_updated_time 没变也要重锚
+import smtc as _sm
+_est = _sm._ClockEstimator()
+_e1 = _est.update(100.0, ("t", "a"), "playing", 10000.0, 200000.0, 0.0, True)
+_e2 = _est.update(101.0, ("t", "a"), "playing", 40000.0, 200000.0, 0.0, False)
+check("SMTC中途挂载补滞后且原始位置前跳无last_updated变化也重锚",
+      abs(_e1 - 11500.0) < 1.0 and abs(_e2 - 41500.0) < 500.0)
+
+# T1.2.1：SMTC position 比真实位置慢 1.0~2.0s 且整秒量化；曲目开头 raw=0 锚定后
+# 必须用单调钟走完全曲，不能被 raw 保持/整秒跳变拉慢，也不能在补跳时误重锚。
+_est2 = _sm._ClockEstimator()
+_e3 = _est2.update(10.0, ("t", "a"), "playing", 0.0, 240000.0, 0.0, True)
+_e4 = _est2.update(11.4, ("t", "a"), "playing", 0.0, 240000.0, 200.0, True)  # 开头 raw=0 保持段
+_e5 = _est2.update(12.5, ("t", "a"), "playing", 1000.0, 240000.0, 50.0, True)  # raw 才跳到 1
+_e6 = _est2.update(16.0, ("t", "a"), "playing", 4000.0, 240000.0, 30.0, True)  # 正常推到 4s
+_e7 = _est2.update(18.0, ("t", "a"), "playing", 6000.0, 240000.0, 30.0, True)  # 落后后一次补跳 2s
+check("SMTC开头锚定后单调钟走时不被量化/补跳拉慢",
+      abs(_e3 - 0.0) < 1.0 and abs(_e4 - 1400.0) < 50.0
+      and abs(_e5 - 2500.0) < 120.0 and abs(_e6 - 6000.0) < 200.0
+      and abs(_e7 - 8000.0) < 200.0)
+
+_est3 = _sm._ClockEstimator()
+_est3.update(0.0, ("t", "a"), "playing", 0.0, 240000.0, 0.0, True)
+_est3.update(5.0, ("t", "a"), "playing", 3000.0, 240000.0, 20.0, True)  # 学到 ~2.0s 滞后
+_b1 = _est3.update(9.0, ("t", "a"), "playing", 2000.0, 240000.0, 20.0, True)  # 拖回 ~2s
+_b2 = _est3.update(11.5, ("t", "a"), "playing", 0.0, 240000.0, 10.0, True)   # 回环/回开头
+check("SMTC后退拖动按滞后补偿重锚且回开头不补滞后",
+      2500.0 <= _b1 <= 4500.0 and _b2 <= 300.0)
+
+# T1.2.1 复审修复：暂停在 30s 后恢复，若 SMTC raw 尚未刷新仍为 0，不能把歌词拉回前奏
+_est4 = _sm._ClockEstimator()
+_est4.update(0.0, ("t", "a"), "playing", 0.0, 240000.0, 0.0, True)
+_p_a = _est4.update(10.0, ("t", "a"), "playing", 10000.0, 240000.0, 0.0, True)
+_p_b = _est4.update(12.0, ("t", "a"), "paused", 10000.0, 240000.0, 0.0, True)
+_p_c = _est4.update(14.0, ("t", "a"), "playing", 0.0, 240000.0, 3000.0, True)
+check("SMTC暂停恢复旧raw=0不把30s附近位置拉回前奏",
+      _p_c > 9000.0 and abs(_p_c - _p_b) < 2500.0)
+_est4b = _sm._ClockEstimator()
+_est4b.update(0.0, ("t", "a"), "playing", 0.0, 240000.0, 0.0, True)
+_est4b.update(1.0, ("t", "a"), "paused", 200.0, 240000.0, 0.0, True)
+_p_d = _est4b.update(2.0, ("t", "a"), "playing", 0.0, 240000.0, 50.0, True)
+check("SMTC开头暂停恢复仍按开头锚定", _p_d <= 300.0)
+
+# T1.2.1 复审修复：已锁定 timebase 卡死在非零位置也要停止刷新样本时间
+_ck = ac.InternalClock()
+_ck.note_status("playing", 30000.0)
+_qk = ac.qpc_now() - int(ac.QPC_FREQ * 0.5)
+_ck._on_sample(1, _qk, 30_000_000_000, 1_000_000_000, 1, 0xBEEF)
+_ck._on_sample(2, _qk + int(ac.QPC_FREQ * 0.1), 30_100_000_000, 1_000_000_000, 1, 0xBEEF)
+_tk = _ck._last_sample_t
+_ck._on_sample(3, _qk + int(ac.QPC_FREQ * 0.4), 30_100_000_000, 1_000_000_000, 1, 0xBEEF)
+_ck._on_sample(4, _qk + int(ac.QPC_FREQ * 0.8), 30_100_000_000, 1_000_000_000, 1, 0xBEEF)
+check("已锁定timebase卡死非零值不刷新样本时间",
+      _ck._tb_lock == 0xBEEF and _ck._last_sample_t == _tk
+      and abs(_ck._pos_s - 30.1) < 0.01)
+
+# T1.2.1 复审修复：need_smtc 候选在 SMTC 未知时不过期；SMTC 首帧到达后主动复核并锁定
+_ckn = ac.InternalClock()
+_qn = ac.qpc_now()
+_ckn._tb_cands[0xFEED] = {"pos": 10.0, "q": _qn, "seq": 1, "n": 2,
+                          "at": time.monotonic() - 30.0, "need_smtc": True}
+_ckn._verify_pending()
+check("need_smtc候选SMTC未知时不被15秒过期清理", 0xFEED in _ckn._tb_cands)
+_ckn.note_status("playing", 10000.0)
+check("SMTC首帧到达后need_smtc候选立即复核锁定",
+      _ckn._tb_lock == 0xFEED and _ckn._has_sample)
+
+# T1.2.1 复审修复：候选 seq 早于当前序号时提升不得回退 _seq
+_cks = ac.InternalClock()
+_cks.note_status("playing", 30000.0)
+_cks._seq = 10
+_cks._tb_cands[0x111] = {"pos": 30.0, "q": ac.qpc_now(), "seq": 4, "n": 2, "at": time.monotonic()}
+_cks._verify_pending()
+check("候选提升不回退已处理序号", _cks._tb_lock == 0x111 and _cks._seq == 10)
+
+# T1.2.1 复审修复：SMTC 已知时，锁定 tb 静默后新 tb 与 SMTC 吻合才接管
+_ckt = ac.InternalClock()
+_ckt.note_status("playing", 30000.0)
+_qt = ac.qpc_now() - int(ac.QPC_FREQ * 0.5)
+_ckt._on_sample(1, _qt, 30_000_000_000, 1_000_000_000, 1, 0xAAA)
+_ckt._on_sample(2, _qt + int(ac.QPC_FREQ * 0.1), 30_100_000_000, 1_000_000_000, 1, 0xAAA)
+_ckt._last_sample_t -= 3.0
+_ckt._tb_last_t -= 2.0
+_ckt.note_status("playing", 60000.0)
+_qt2 = ac.qpc_now() - int(ac.QPC_FREQ * 0.2)
+_ckt._on_sample(3, _qt2, 60_000_000_000, 1_000_000_000, 1, 0xBBB)
+_ckt._on_sample(4, _qt2 + int(ac.QPC_FREQ * 0.1), 60_050_000_000, 1_000_000_000, 1, 0xBBB)
+check("SMTC已知时静默后新tb吻合才接管", _ckt._tb_lock == 0xBBB and _ckt._has_sample)
+
+# T1.2.1 复审修复：切歌 key 空帧抖动不重置；不同歌重置；同名回环/拖回开头重置
+import types as _types
+class _DummyWin:
+    def apply_state(self, st): pass
+class _DummyClock:
+    def __init__(self): self.resets = 0; self.notes = []
+    def reset_for_track(self): self.resets += 1
+    def note_status(self, s, p=None): self.notes.append((s, p))
+_dc = mn.Controller.__new__(mn.Controller)
+_dc.clock = _DummyClock(); _dc.window = _DummyWin()
+_dc._clock_track_key = None; _dc._clock_last_pos_ms = None
+_dc._clock_reset_grace_until = 0.0; _dc._play_status = ""
+for _nm in ("on_worker_state", "_reset_clock_for_track", "_clock_track_label"):
+    setattr(_dc, _nm, _types.MethodType(getattr(mn.Controller, _nm), _dc))
+_a = {"found": True, "title": "歌A", "artist": "歌手", "status": "playing", "position_ms": 10000.0}
+_dc.on_worker_state(_a)
+_dc.on_worker_state({"found": False, "ts": time.monotonic()})
+_dc.on_worker_state(dict(_a))
+check("切歌key短暂为空/恢复不触发多余reset", _dc.clock.resets == 0 and _dc._clock_track_key == ("歌A", "歌手"))
+_dc.on_worker_state({"found": True, "title": "歌B", "artist": "歌手", "status": "playing", "position_ms": 5000.0})
+check("切到不同歌触发一次reset", _dc.clock.resets == 1 and _dc._clock_track_key == ("歌B", "歌手"))
+_dc._clock_last_pos_ms = 200000.0
+_dc.on_worker_state({"found": True, "title": "歌B", "artist": "歌手", "status": "playing", "position_ms": 500.0})
+check("同名回环/拖回开头触发reset", _dc.clock.resets == 2)
+
+# T1.2.1 复审修复：竖排间奏列无论高度都不拆列，且前奏<3s也预留宽度
+_o4 = newov(vertical=True, ltr=True)
+_o4._lines = [mkline(2000, 4000, "前奏很短的第一句")]
+_o4._times = [2000]
+_cols4, _ = _o4._vert_columns(_o4._fs(), 100, with_header=False)
+_inter4 = [c for c in _cols4 if c["kind"] == "interlude"]
+check("竖排间奏列极小高度仍保持单列且定宽",
+      len(_inter4) == 1 and abs(_inter4[0]["width"] - _o4._fs() * 1.5) < 0.01)
+_w_before, _ = _o4._calc_size()
+_o4._lines = [mkline(0, 4000, "前奏很短的第一句")]
+_o4._times = [0]
+_w_zero, _ = _o4._calc_size()
+check("竖排前奏<3s也预留间奏列宽", _w_before >= _w_zero)
+
+_o2 = newov()
+_o2._status = "none"; _o2._anchor_ms = 0.0; _o2._anchor_t = 0.0
+_o2._offset_ms = 0
+_o2._update_smtc_anchor(10000.0, "playing", 0.0)
+_o2._update_smtc_anchor(10350.0, "playing", 0.35)
+check("SMTC平滑位置直接跟随不额外加500ms",
+      abs(_o2._anchor_ms - 10350.0) < 1.0 and abs(_o2._anchor_t - 0.35) < 1e-6)
+_o2._update_smtc_anchor(10700.0, "playing", 0.70)
+check("SMTC连续平滑更新锚点", abs(_o2._anchor_ms - 10700.0) < 1.0 and abs(_o2._anchor_t - 0.70) < 1e-6)
+
+_o3 = newov(vertical=True, ltr=True)
+_o3._lines = [mkline(10000, 12000, "第一句")]
+_o3._times = [10000]; _o3._pos = 0
+_cols3, _ = _o3._vert_columns(_o3._fs(), 600, with_header=False)
+_inter3 = [c for c in _cols3 if c["kind"] == "interlude"]
+check("竖排间奏占位列带span", bool(_inter3) and _inter3[0].get("span_end") == 10000)
+_dotcalls = []
+_o3._draw_vert_col = lambda *a, **k: None
+_o3._draw_interlude_dots = lambda *a, **k: _dotcalls.append((a, k))
+_o3._paint_vertical(_DummyPainter(), 300, 600, _o3._fs())
+check("竖排间奏点走脉冲绘制且限制列宽",
+      len(_dotcalls) >= 1 and _dotcalls[0][1].get("max_width", 0) > 0)
 
 bad = [n for n, ok in PASS if not ok]
 print("\n%d/%d passed" % (len(PASS) - len(bad), len(PASS)))

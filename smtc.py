@@ -21,6 +21,12 @@ from PySide6.QtCore import QThread, Signal
 
 _STATUS = {0: "closed", 1: "opened", 2: "changing", 3: "stopped", 4: "playing", 5: "paused"}
 
+# Apple Music 写进 SMTC 的 position 是整秒且比真实播放位置滞后约 1.0~2.0 秒
+# （实测整首歌里在 1.0~2.0s 间波动，均值约 1.5s；且刷新间隔约 1.02~1.03s，
+# 会周期性地落后后一次跳多秒）。中途挂载/拖动后若直接拿 position 当锚点，
+# 歌词会整体慢 1 秒多；这里用实测均值补偿，并在播放中持续学习该曲当前滞后量。 
+DEFAULT_RAW_LAG_MS = 1500.0
+
 
 class _ClockEstimator:
     def __init__(self):
@@ -32,54 +38,108 @@ class _ClockEstimator:
         self.est_ms = 0.0
         self.est_at = 0.0
         self.last_raw_ms = 0.0
+        self.lag_ms = None   # 最近观测到的 SMTC raw 落后真实播放位置的毫秒数
+
+    def _anchor_from_raw(self, raw_ms: float, elapsed_ms: float, playing: bool,
+                         end_ms: float) -> float:
+        """把 SMTC 原始整秒位置换算成真实播放位置锚点。
+
+        曲目开头（raw <= 0.5s）时 Apple 会把时间轴重置到 0，此时 raw 本身没有滞后，
+        用 raws + 流逝时间即可；其余时候补上该曲学到的滞后量（没有历史用实测均值）。
+        """
+        v = raw_ms + (elapsed_ms if (playing and raw_ms > 500.0) else 0.0)
+        if raw_ms > 500.0:
+            v += self.lag_ms if self.lag_ms is not None else DEFAULT_RAW_LAG_MS
+        if end_ms > 0:
+            v = min(v, end_ms)
+        return max(0.0, v)
+
+    def _learn_lag(self, pred_ms: float, raw_est_ms: float):
+        """用外推位置与 raw 的差值学习当前滞后（只接受合理区间，平滑更新）。"""
+        lag_obs = pred_ms - raw_est_ms
+        if 200.0 <= lag_obs <= 5000.0:
+            if self.lag_ms is None:
+                self.lag_ms = lag_obs
+            else:
+                self.lag_ms = 0.8 * self.lag_ms + 0.2 * lag_obs
 
     def update(self, now: float, key, status: str, raw_ms: float, end_ms: float,
                elapsed_ms: float, lu_changed: bool) -> float:
         """now 用 time.monotonic()；elapsed_ms 是 SMTC last_updated_time 到现在的流逝毫秒。"""
         playing = status == "playing"
-        cand = raw_ms + (elapsed_ms if playing else 0.0)
+        raw_est = raw_ms + (elapsed_ms if playing else 0.0)
         if end_ms > 0:
-            cand = min(cand, end_ms)
+            raw_est = min(raw_est, end_ms)
 
         new_track = (key != self.key) or self.status == ""
         changed = (not new_track) and (status != self.status)
 
         if new_track:
-            self.est_ms = cand
+            if key != self.key:
+                self.lag_ms = None
+            self.est_ms = self._anchor_from_raw(raw_ms, elapsed_ms, playing, end_ms)
             self.est_at = now
         elif changed:
             if playing:
                 # 暂停→播放：尽量沿用暂停时冻结的平滑位置（cand 是整秒量化值，会偏小）
-                diff = cand - self.est_ms
-                if -1200.0 <= diff <= 50.0:
-                    self.est_ms = max(0.0, self.est_ms)
+                if raw_ms <= 500.0:
+                    # 曲目开头/回开头才按 raw 重置；若暂停位置明显不在开头，
+                    # 这里的 raw<=0.5s 是旧值/未刷新，不能把歌词拉回前奏。
+                    if self.est_ms <= 1500.0:
+                        self.est_ms = max(0.0, raw_ms)
+                    self.est_at = now
                 else:
-                    self.est_ms = cand
-                self.est_at = now
+                    cand = self._anchor_from_raw(raw_ms, elapsed_ms, True, end_ms)
+                    diff = cand - self.est_ms
+                    if -1200.0 <= diff <= 50.0:
+                        self.est_ms = max(0.0, self.est_ms)
+                    else:
+                        self.est_ms = cand
+                    self.est_at = now
             else:
                 if self.status == "playing":
                     pred = self.est_ms + (now - self.est_at) * 1000.0
                     if end_ms > 0:
                         pred = min(pred, end_ms)
-                    if abs(raw_ms - pred) > 1500.0:   # 暂停前被拖动过
-                        pred = raw_ms
                     self.est_ms = max(0.0, pred)
                 else:
-                    self.est_ms = raw_ms
+                    self.est_ms = self._anchor_from_raw(raw_ms, 0.0, False, end_ms)
                 self.est_at = now
         elif playing:
-            if lu_changed:
-                pred = self.est_ms + (now - self.est_at) * 1000.0
-                diff = cand - pred
-                # 比外推值靠前（或后退超过 1.2 秒 = 用户拖进度条）才重锚；
-                # 比外推值偏低的量化样本（最多低 1 秒）直接忽略
-                if diff > 30.0 or diff < -1200.0:
-                    self.est_ms = cand
-                    self.est_at = now
+            pred = self.est_ms + (now - self.est_at) * 1000.0
+            if end_ms > 0:
+                pred = min(pred, end_ms)
+            delta_raw = raw_ms - self.last_raw_ms
+            if delta_raw < -200.0:
+                # 后退/回环/拖回开头：按当前滞后补偿重新锚定；回到开头则不补滞后
+                if raw_ms <= 500.0:
+                    self.lag_ms = None
+                self.est_ms = self._anchor_from_raw(raw_ms, elapsed_ms, True, end_ms)
+                self.est_at = now
+            elif delta_raw > 1500.0:
+                if delta_raw <= 3000.0:
+                    # Apple 落后后补跳 2~3 秒属正常刷新（不是用户拖动）：只学习滞后
+                    self._learn_lag(pred, raw_est)
+                else:
+                    # 大幅前跳：拖进度条重锚（按当前滞后量换算到真实位置）
+                    cand = self._anchor_from_raw(raw_ms, elapsed_ms, True, end_ms)
+                    if abs(cand - pred) > 400.0:
+                        self.est_ms = cand
+                        self.est_at = now
+                    else:
+                        self._learn_lag(pred, raw_est)
+            else:
+                # 正常整秒推进（0~1s，偶尔 1.x s 的补跳）：只学习滞后，不拿量化值否决单调钟外推
+                if raw_ms <= 500.0 and self.last_raw_ms <= 500.0:
+                    # 曲目开头的 raw=0 保持段（Apple 重置时间轴后约 1~2 秒才递增到 1）：
+                    # 此时 raw 是钳在 0 的，不能拿它来学习滞后或重锚，继续用开头锚点外推。
+                    pass
+                else:
+                    self._learn_lag(pred, raw_est)
         else:
             # 暂停中：只有整秒位置明显变了（拖进度条）才跟随
             if abs(raw_ms - self.last_raw_ms) > 150.0:
-                self.est_ms = raw_ms
+                self.est_ms = self._anchor_from_raw(raw_ms, 0.0, False, end_ms)
                 self.est_at = now
 
         self.key = key
